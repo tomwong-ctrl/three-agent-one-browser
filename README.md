@@ -2,6 +2,9 @@
 
 > An experimental extension project based on `one-agent-one-browser`. 100% vibe coding, mainly using open-source models, supporting JS and network
 
+Due to the JS engine's x64 emitter, this project is only available in the Windows x64 version.
+Because the JS engine isn't satisfying, it won't be open-sourced for now. Once it's good enough, it will be open-sourced.
+
 **demo**
 
 **acid 2 test**
