@@ -1,0 +1,19 @@
+﻿<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>slider host</title>
+<style>
+  body { margin: 0; background: #ffffff; }
+  input[type=range] { width: 300px; margin: 40px; }
+</style></head>
+<body>
+<input id="speed" type="range" min="0" max="100" value="20">
+<span id="speedLabel">0.2×</span>
+<script>
+  var speedInput = document.getElementById('speed');
+  var speedLabel = document.getElementById('speedLabel');
+  speedInput.addEventListener('input', function () {
+    speedLabel.textContent = parseFloat(speedInput.value).toFixed(1) + '\u00d7';
+  });
+</script>
+</body>
+</html>
