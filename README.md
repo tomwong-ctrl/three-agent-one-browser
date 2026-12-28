@@ -1,8 +1,6 @@
 # three-agent-one-browser
 
-> Three Agents, One Browser: an experimental extension project based on `one-agent-one-browser`.
-> 100% vibe coding, mainly using open-source models
-> JS and network supported
+> An experimental extension project based on `one-agent-one-browser`. 100% vibe coding, mainly using open-source models, supporting JS and network
 **demo**
 
 **acid 2 test**
