@@ -2,8 +2,7 @@
 
 > Three Agents, One Browser: an experimental extension project based on `one-agent-one-browser`.
 > 100% vibe coding, mainly using open-source models
-> Adding JS and network support, making it a real toy-level browser
-
+> JS and network supported
 **demo**
 
 **acid 2 test**
