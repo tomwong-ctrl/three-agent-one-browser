@@ -271,6 +271,14 @@ pub(super) fn compound_matches(selector: &crate::css::CompoundSelector, element:
         return false;
     }
 
+    // The synthetic document root is not an element: no selector matches
+    // it — not even the universal one. Without this guard the acid2's
+    // `* html .parser` star-hack matches (the walk sees the root as the
+    // '*' ancestor) and the gray declaration wrongly wins.
+    if element.name == "#document" {
+        return false;
+    }
+
     if let Some(tag) = selector.tag.as_deref() {
         // selectors-3 section 6.2: the universal selector "*" matches
         // every element type.

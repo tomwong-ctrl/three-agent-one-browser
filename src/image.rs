@@ -215,7 +215,51 @@ fn decode_png_argb32(data: &[u8]) -> Result<Argb32Image, String> {
 
 #[cfg(target_os = "windows")]
 fn decode_png_argb32(data: &[u8]) -> Result<Argb32Image, String> {
-    crate::win::wic::decode_png_argb32(data)
+    let image = crate::win::wic::decode_png_argb32(data)?;
+    // WIC's PNG decoder leaves the alpha of fully-dark pixels at 0 when the
+    // PNG carries no alpha channel (the acid2 eyes 2x2 checkerboard's black
+    // squares decoded transparent over the page background). The PNG
+    // grammar is unambiguous: without an alpha colour type and without a
+    // tRNS chunk the image is fully opaque — enforce that after the decode.
+    if png_carries_alpha(data) {
+        Ok(image)
+    } else {
+        let mut image = image;
+        for px in image.data.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        Ok(image)
+    }
+}
+
+/// Whether the PNG bytes carry any transparency source: an alpha colour
+/// type (4 gray+alpha, 6 RGBA) or a tRNS chunk (which must precede IDAT).
+fn png_carries_alpha(data: &[u8]) -> bool {
+    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    if data.len() < 26 || data[0..8] != SIGNATURE {
+        // Not decodable as a PNG here: leave the decoded alpha untouched.
+        return true;
+    }
+    // The colour type sits at offset 25 (8 signature + 4 length + 4 type
+    // + 8 width + 4 height + 1 bit depth).
+    let color_type = data[25];
+    if color_type == 4 || color_type == 6 {
+        return true;
+    }
+    let mut i = 8usize;
+    while i + 8 <= data.len() {
+        let len =
+            u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]])
+                as usize;
+        if &data[i + 4..i + 8] == b"tRNS" {
+            return true;
+        }
+        if &data[i + 4..i + 8] == b"IDAT" {
+            break;
+        }
+        i = i.checked_add(12 + len).unwrap_or(data.len());
+    }
+    false
 }
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]

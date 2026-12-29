@@ -66,7 +66,22 @@ impl<'a> Parser<'a> {
                             children: Vec::new(),
                         });
 
-                        let text = self.consume_raw_text_until_end_tag(&name);
+                        let mut text = self.consume_raw_text_until_end_tag(&name);
+                        // XHTML-compat style/script content: the CDATA
+                        // wrapper (`<![CDATA[ ... ]]>`) is a literal text
+                        // token in HTML syntax — strip it so the .xht
+                        // reftests' style sheets apply.
+                        if name == "style" {
+                            let t = text.trim_start();
+                            if t.starts_with("<![CDATA[") {
+                                if let Some(rest) = t.strip_prefix("<![CDATA[") {
+                                    text = rest
+                                        .strip_suffix("]]>")
+                                        .unwrap_or(rest)
+                                        .to_string();
+                                }
+                            }
+                        }
                         if !text.is_empty() {
                             stack
                                 .last_mut()
@@ -474,6 +489,29 @@ fn decode_html_entities(input: &str) -> String {
             "quot" => out.push('"'),
             "apos" => out.push('\''),
             "nbsp" => out.push('\u{00A0}'),
+            // HTML named entities used by the WPT text tests (the common
+            // set; the full table is the follow-up).
+            "NewLine" | "newline" => out.push('\n'),
+            "Tab" => out.push('\t'),
+            "copy" => out.push('\u{00A9}'),
+            "reg" => out.push('\u{00AE}'),
+            "trade" => out.push('\u{2122}'),
+            "hellip" => out.push('\u{2026}'),
+            "mdash" => out.push('\u{2014}'),
+            "ndash" => out.push('\u{2013}'),
+            "lsquo" => out.push('\u{2018}'),
+            "rsquo" => out.push('\u{2019}'),
+            "ldquo" => out.push('\u{201C}'),
+            "rdquo" => out.push('\u{201D}'),
+            "bull" => out.push('\u{2022}'),
+            "middot" => out.push('\u{00B7}'),
+            "laquo" => out.push('\u{00AB}'),
+            "raquo" => out.push('\u{00BB}'),
+            "deg" => out.push('\u{00B0}'),
+            "plusmn" => out.push('\u{00B1}'),
+            "frac12" => out.push('\u{00BD}'),
+            "times" => out.push('\u{00D7}'),
+            "divide" => out.push('\u{00F7}'),
             _ if entity.starts_with("#x") || entity.starts_with("#X") => {
                 if let Ok(value) = u32::from_str_radix(&entity[2..], 16) {
                     if let Some(ch) = char::from_u32(value) {

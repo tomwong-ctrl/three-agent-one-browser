@@ -43,6 +43,11 @@ impl ScaleFactor {
         Self { scale_1024 }
     }
 
+    /// The raw CSS→device factor (e.g. 1.25 at 125% display scaling).
+    pub fn factor(self) -> f32 {
+        f64::from(self.scale_1024) as f32 / 1024.0
+    }
+
     pub fn css_size_to_device_px(self, css_px: i32) -> i32 {
         let css_px = i64::from(css_px);
         let scaled = mul_div_round_nearest(css_px, i64::from(self.scale_1024), 1024);

@@ -268,6 +268,9 @@ pub struct DrawBackgroundImage {
     pub repeat: u8,
     /// background-position as percentages of the leftover space.
     pub position: (f32, f32),
+    /// The <length> position components: an exact px offset from the
+    /// origin edge (the acid2 checker interleave uses `1px 0`).
+    pub position_px: (f32, f32),
     /// The positioning area (css-backgrounds-3 section 2.8): the tiles tile
     /// this rect.
     pub origin: (i32, i32, i32, i32),
@@ -515,6 +518,12 @@ fn top_border_outline_y(x: f32, width: f32, radius_x: f32, radius_y: f32) -> f32
 }
 
 pub trait Painter: TextMeasurer {
+    /// The CSS→device scale this painter applies (1.0 when unscaled). The
+    /// background-tile composer renders fractional-phase patterns (the
+    /// acid2's 2px checker at a 1.25 display scale) at device resolution.
+    fn device_scale(&self) -> f32 {
+        1.0
+    }
     fn clear(&mut self) -> Result<(), String>;
     fn push_opacity(&mut self, opacity: u8) -> Result<(), String>;
     fn pop_opacity(&mut self, opacity: u8) -> Result<(), String>;

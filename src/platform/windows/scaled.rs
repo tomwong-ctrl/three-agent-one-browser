@@ -40,6 +40,10 @@ impl TextMeasurer for ScaledPainter<'_> {
 }
 
 impl Painter for ScaledPainter<'_> {
+    fn device_scale(&self) -> f32 {
+        self.scale.factor()
+    }
+
     fn clear(&mut self) -> Result<(), String> {
         self.inner.clear()
     }

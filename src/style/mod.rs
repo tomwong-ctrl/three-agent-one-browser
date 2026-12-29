@@ -418,6 +418,19 @@ pub enum WordBreak {
     KeepAll,
 }
 
+/// css-text-3 section 5.3: the line breaking strictness. `Anywhere` allows
+/// a soft wrap between every typographic character unit (the spaces still
+/// follow the white-space rules).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LineBreakStyle {
+    #[default]
+    Auto,
+    Loose,
+    Normal,
+    Strict,
+    Anywhere,
+}
+
 /// The overflow-wrap modes (css-text-3 section 5.4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OverflowWrap {
@@ -535,6 +548,9 @@ pub enum Display {
     TableCell,
     /// css-grid-1 section 3: a block-level grid container.
     Grid,
+    /// css-display-3 section 2: an inline-level flex container (laid out
+    /// as flex; the inline-level box).
+    InlineFlex,
     /// `display: contents` (css-display-3 section 2.5): the element generates
     /// no box; its children participate in the parent's layout.
     Contents,
@@ -616,6 +632,40 @@ pub enum FontFamily {
     SansSerif,
     Serif,
     Monospace,
+    /// css-fonts-4: a named family passed through to the platform font
+    /// system (the name is interned; the id resolves via
+    /// font_family_name).
+    Named(u32),
+}
+
+/// The intern table for the named font families (keeps FontFamily Copy).
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+static FONT_NAME_INTERN: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
+static FONT_NAME_NEXT: AtomicU32 = AtomicU32::new(1);
+static FONT_NAME_LIST: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+pub fn intern_font_name(name: &str) -> u32 {
+    let key = name.trim().to_string();
+    let mut guard = FONT_NAME_INTERN.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    if let Some(id) = map.get(&key) {
+        return *id;
+    }
+    let id = FONT_NAME_NEXT.fetch_add(1, Ordering::SeqCst);
+    map.insert(key.clone(), id);
+    let mut list = FONT_NAME_LIST.lock().unwrap();
+    list.get_or_insert_with(Vec::new).push(key);
+    id
+}
+
+pub fn font_family_name(id: u32) -> String {
+    let list = FONT_NAME_LIST.lock().unwrap();
+    list.as_ref()
+        .and_then(|l| l.get(id.saturating_sub(1) as usize))
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// The document language, used by the text backend to pick the font fallback
@@ -979,6 +1029,11 @@ impl TimingFunction {
 #[derive(Clone, Debug)]
 pub struct ComputedStyle {
     pub display: Display,
+    /// The parent's computed border colours at inherit_from time: the
+    /// border-*-color: inherit chain reads these (border colours are
+    /// non-inherited, so the ordinary fields carry only the defaults).
+    pub parent_border_side_colors: [Option<crate::geom::Color>; 4],
+    pub parent_border_color: crate::geom::Color,
     pub visibility: Visibility,
     pub position: Position,
     pub float: Float,
@@ -1051,6 +1106,11 @@ pub direction: Direction,
     /// background-position as percentages of the leftover space
     /// (css-backgrounds-3 section 2.6; keywords map to 0/50/100).
     pub background_position: (f32, f32),
+    /// The <length> components of the position (css-backgrounds-3 §2.6):
+    /// an exact offset from the origin edge, applied at paint time (the
+    /// percentage part stays separate — the acid2's `fixed 1px 0` checker
+    /// interleave depends on the exact 1px).
+    pub background_position_px: (f32, f32),
     /// background-size (css-backgrounds-3 section 2.9): Auto (the natural
     /// size), Cover, Contain, or explicit (width, height) in px.
     pub background_size: BackgroundSize,
@@ -1092,6 +1152,9 @@ pub border_image: Option<BorderImageState>,
     pub font_stretch_pct: u16,
     /// CSS word-spacing in px (css-text-3 section 7.1).
     pub word_spacing_px: i32,
+    /// css-text-3 section 7.1: the percentage part (of the word separator's
+    /// advance; resolved at used-value time).
+    pub word_spacing_percent: Option<f32>,
     /// css-grid-1 section 7: the column/row track definitions (px, auto,
     /// fr); None = the default single-column flow.
     pub grid_template_columns: Option<Vec<GridTrack>>,
@@ -1219,6 +1282,7 @@ pub view_transition_name: Option<String>,
     /// The word-break mode (css-text-3 section 5.1). `break-word` (the
     /// legacy value) maps to `overflow_wrap: BreakWord` at parse time.
     pub word_break: WordBreak,
+    pub line_break: LineBreakStyle,
     /// CSS tab-size in px (css-text-3 section 4.2; the length form).
     pub tab_size_px: i32,
     /// CSS tab-size as a count of space advances (the number form); resolved
@@ -1276,6 +1340,10 @@ pub view_transition_name: Option<String>,
     /// \white-space: nowrap\ 鈥?the inline text does not wrap.
     pub white_space_nowrap: bool,
     pub white_space_pre: bool,
+    /// css-text-3 section 4.1.3: break-spaces — the spaces are preserved
+    /// (like pre) AND the line wraps (like normal; each space is a break
+    /// opportunity).
+    pub white_space_break_spaces: bool,
     /// `box-sizing`: which box the width/height properties describe.
     pub box_sizing: BoxSizing,
     /// \	ransition: opacity <dur>s\ duration; drives the opacity fade speed.
@@ -1297,6 +1365,10 @@ pub view_transition_name: Option<String>,
     pub transition_delay_s: f32,
     /// \overflow: hidden\ 鈥?the subtree is clipped to the content box.
     pub overflow_hidden: bool,
+    /// css-overflow-3: scroll/auto requested (the scrollable overflow —
+    /// the engine tracks it for getComputedStyle; the scrollbar is the
+    /// follow-up).
+    pub overflow_scroll: bool,
     /// css-overflow-3: the per-axis override (None = follow
     /// overflow_hidden); x = the horizontal axis.
     pub overflow_x_hidden: Option<bool>,
@@ -1395,6 +1467,13 @@ impl ComputedStyle {
     pub fn root_defaults() -> ComputedStyle {
         ComputedStyle {
             display: Display::Block,
+            parent_border_side_colors: [None, None, None, None],
+            parent_border_color: crate::geom::Color {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
             visibility: Visibility::Visible,
             position: Position::Static,
             float: Float::None,
@@ -1422,6 +1501,7 @@ direction: crate::style::Direction::Ltr,
             writing_mode: crate::style::WritingMode::HorizontalTb,
             text_orientation: crate::style::TextOrientation::Mixed,
             text_combine_upright: crate::style::TextCombineUpright::None,
+            overflow_scroll: false,
             text_overflow: crate::style::TextOverflow::Clip,
             underline_position: crate::style::UnderlinePosition::Auto,
             text_emphasis_mark: None,
@@ -1459,6 +1539,7 @@ border_side_colors: [None; 4],
             overflow_y_hidden: None,
             white_space_nowrap: false,
             white_space_pre: false,
+            white_space_break_spaces: false,
             box_sizing: BoxSizing::ContentBox,
             transition_opacity_s: 1.0,
             transition_bg_color: false,
@@ -1501,6 +1582,7 @@ border_side_colors: [None; 4],
             list_style_type: crate::style::ListStyleType::Disc,
             list_style_position: crate::style::ListStylePosition::Outside,
             word_spacing_px: 0,
+            word_spacing_percent: None,
             text_indent: None,
             grid_template_columns: None,
             grid_template_rows: None,
@@ -1552,11 +1634,13 @@ view_transition_name: None,
             grid_row_span: None,
             overflow_wrap: crate::style::OverflowWrap::Normal,
             word_break: crate::style::WordBreak::Normal,
+            line_break: LineBreakStyle::Auto,
             tab_size_px: 0,
             tab_size_count: None,
             height_keyword: None,
             background_image_url: None,
             background_position: (0.0, 0.0),
+    background_position_px: (0.0, 0.0),
             background_size: crate::style::BackgroundSize::Auto,
             background_clip: crate::style::BackgroundBox::BorderBox,
             background_origin: crate::style::BackgroundBox::PaddingBox,
@@ -1583,6 +1667,8 @@ view_transition_name: None,
     pub fn inherit_from(parent: &ComputedStyle, display: Display) -> ComputedStyle {
         ComputedStyle {
             display,
+            parent_border_side_colors: parent.border_side_colors,
+            parent_border_color: parent.border_color,
             visibility: Visibility::Visible,
             position: Position::Static,
             float: Float::None,
@@ -1646,10 +1732,12 @@ border_side_colors: [None; 4],
             animation: None,
             z_index: 0,
             overflow_hidden: false,
+            overflow_scroll: false,
             overflow_x_hidden: None,
             overflow_y_hidden: None,
             white_space_nowrap: false,
             white_space_pre: false,
+            white_space_break_spaces: false,
             box_sizing: BoxSizing::ContentBox,
             transition_opacity_s: 1.0,
             transition_bg_color: false,
@@ -1695,6 +1783,7 @@ border_side_colors: [None; 4],
             grid_row_start: None,
             grid_row_span: None,
             word_spacing_px: 0,
+            word_spacing_percent: None,
             text_indent: None,
             grid_template_columns: None,
             grid_template_rows: None,
@@ -1742,11 +1831,13 @@ view_transition_name: None,
             contain_size: false,
             overflow_wrap: crate::style::OverflowWrap::Normal,
             word_break: crate::style::WordBreak::Normal,
+            line_break: LineBreakStyle::Auto,
             tab_size_px: 0,
             tab_size_count: None,
             height_keyword: None,
             background_image_url: None,
             background_position: (0.0, 0.0),
+    background_position_px: (0.0, 0.0),
             background_size: crate::style::BackgroundSize::Auto,
             background_clip: crate::style::BackgroundBox::BorderBox,
             background_origin: crate::style::BackgroundBox::PaddingBox,

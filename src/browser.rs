@@ -249,9 +249,11 @@ pub struct BrowserApp {
     /// applied once the first render has built the element rects.
     pending_fragment: Option<String>,
     /// The pre-composed tiled background images (the many-tile draw_image
-    /// batching): keyed by (the source image address, the composite size).
+    /// batching): keyed by (the source image address, the compose region's
+    /// origin/size and the tile phase — the region is the painting area, so
+    /// a fixed attachment's viewport-anchored grid stays correct).
     tile_composite_cache:
-    std::collections::HashMap<(usize, u32, u32), std::sync::Arc<crate::image::Argb32Image>>,
+    std::collections::HashMap<(usize, i32, i32, i32, i32, i32, i32, i32), std::sync::Arc<crate::image::Argb32Image>>,
     url_loader: Option<UrlLoader>,
     base: Option<PageBase>,
     location: Option<PageLocation>,
@@ -614,6 +616,12 @@ pub fn from_file_with_viewport(
         self.pending_fragment = fragment;
     }
 
+    /// The viewport the app currently renders against (the test hooks'
+    /// pointer events must use the same space the hit-test compares).
+    pub fn current_viewport(&self) -> crate::render::Viewport {
+        self.last_viewport
+    }
+
     /// Records the viewport the host is rendering at and forwards it to the
     /// JS bridge (`window.innerWidth/innerHeight`). Called by the runners
     /// before the first tick so page scripts see real values while the
@@ -729,6 +737,7 @@ fn css_length_px(l: &crate::style::CssLength) -> i32 {
             crate::style::Display::Inline => "inline",
             crate::style::Display::None => "none",
             crate::style::Display::InlineBlock => "inline-block",
+            crate::style::Display::InlineFlex => "inline-flex",
             crate::style::Display::Flex => "flex",
             crate::style::Display::Table => "table",
             crate::style::Display::TableRow => "table-row",
@@ -914,13 +923,87 @@ crate::style::Display::ListItem => "list-item",
         let clip_path_str = style.clip_path.as_ref()
             .map(|verts| format!("polygon({} vertices)", verts.len()))
             .unwrap_or_else(|| "none".to_string());
-        let border_top_str = format!("{}px", style.border_width.top);
-        let border_left_str = format!("{}px", style.border_width.left);
-        let border_right_str = format!("{}px", style.border_width.right);
-        let border_bottom_str = format!("{}px", style.border_width.bottom);
+        let border_used = style.effective_border_width();
+        let border_top_str = format!("{}px", border_used.top);
+        let border_left_str = format!("{}px", border_used.left);
+        let border_right_str = format!("{}px", border_used.right);
+        let border_bottom_str = format!("{}px", border_used.bottom);
         let border_radius_str = match &style.border_radius_percent {
             Some(p) => format!("{}%", (p * 100.0) as i32),
             None => format!("{}px", style.border_radius_px),
+        };
+        let border_top_left_radius_str = border_radius_str.clone();
+        // css-backgrounds-3 section 5: the border-image computed strings
+        // (source/slice/width/outset/repeat) for getComputedStyle.
+        // css-overflow-3 section 3: the computed overflow (hidden only is
+        // tracked; scroll/auto are the follow-up).
+        let overflow_str = if style.overflow_hidden {
+            "hidden"
+        } else if style.overflow_scroll {
+            "scroll"
+        } else {
+            "visible"
+        };
+        let bi_source_str = match &style.border_image {
+            Some(bi) => match &bi.source_url {
+                // The JSON string value must escape the inner quotes:
+                // `url("x.png")` inside a JSON string literal would
+                // otherwise terminate the value early and corrupt the
+                // whole cs-json (the host's parse then fails and the
+                // getComputedStyle read falls back to `none`).
+                Some(u) => format!("url({})", u),
+                None => "none".to_string(),
+            },
+            None => "none".to_string(),
+        };
+
+
+        let bi_slice_str = match &style.border_image {
+            Some(bi) => {
+                let (t, r, b, l, fill) = bi.slice;
+                let nums = format!("{} {} {} {}", t, r, b, l);
+                if fill {
+                    format!("{} fill", nums)
+                } else {
+                    nums
+                }
+            }
+            None => "100%".to_string(),
+        };
+        let bi_width_str = "1".to_string();
+        let bi_outset_str = "0".to_string();
+        let bi_repeat_str = match &style.border_image {
+            Some(bi) => {
+                let fmt = |r: &crate::style::BorderImageRepeat| match r {
+                    crate::style::BorderImageRepeat::Stretch => "stretch",
+                    crate::style::BorderImageRepeat::Repeat => "repeat",
+                    crate::style::BorderImageRepeat::Round => "round",
+                    crate::style::BorderImageRepeat::Space => "space",
+                };
+                format!("{} {}", fmt(&bi.repeat.0), fmt(&bi.repeat.1))
+            }
+            None => "stretch".to_string(),
+        };
+        let box_shadow_str = if style.box_shadows.is_empty() {
+            "none".to_string()
+        } else {
+            let shadows: Vec<String> = style
+                .box_shadows
+                .iter()
+                .map(|sh| {
+                    format!(
+                        "rgba({},{},{},{}) {}px {}px {}px 0px",
+                        sh.color.r,
+                        sh.color.g,
+                        sh.color.b,
+                        (sh.color.a as f32 / 255.0 * 100.0).round() / 100.0,
+                        sh.x_px,
+                        sh.y_px,
+                        sh.blur_px
+                    )
+                })
+                .collect();
+            shadows.join(", ")
         };
         let track_str = |tracks: &Vec<crate::style::GridTrack>| -> String {
             tracks.iter().map(|tr| match tr {
@@ -1018,11 +1101,21 @@ crate::style::Display::ListItem => "list-item",
             crate::style::FontStyle::Oblique => "oblique",
         };
         let font_family_str = match style.font_family {
-            crate::style::FontFamily::SansSerif => "sans-serif",
-            crate::style::FontFamily::Serif => "serif",
-            crate::style::FontFamily::Monospace => "monospace",
+            crate::style::FontFamily::SansSerif => "sans-serif".to_string(),
+            crate::style::FontFamily::Serif => "serif".to_string(),
+            crate::style::FontFamily::Monospace => "monospace".to_string(),
+            crate::style::FontFamily::Named(id) => {
+                crate::style::font_family_name(id)
+            }
         };
-        let white_space_str = if style.white_space_pre && style.white_space_nowrap {
+        // css-text-3 section 4.1.1: the white-space value reconstruction
+        // (pre+nowrap was the OLD encoding of pre-wrap; with break-spaces
+        // added the nowrap flag now correctly distinguishes pre from
+        // pre-wrap: pre = preserved + no wrap, pre-wrap = preserved + wrap,
+        // break-spaces = preserved + wrap with per-space breaks).
+        let white_space_str = if style.white_space_break_spaces {
+            "break-spaces"
+        } else if style.white_space_pre && !style.white_space_nowrap {
             "pre-wrap"
         } else if style.white_space_pre {
             "pre"
@@ -1072,7 +1165,7 @@ crate::style::Display::ListItem => "list-item",
             None => "currentcolor".to_string(),
         };
         let json = format!(
-            "{{\"display\":\"{}\",\"float\":\"{}\",\"clear\":\"{}\",\"color\":\"{}\",\"background-color\":\"{}\",\"background-image\":\"{}\",\"font-weight\":\"{}\",\"fontWeight\":\"{}\",\"direction\":\"{}\",\"unicode-bidi\":\"{}\",\"unicodeBidi\":\"{}\",\"writing-mode\":\"{}\",\"writingMode\":\"{}\",\"text-orientation\":\"{}\",\"textOrientation\":\"{}\",\"text-combine-upright\":\"{}\",\"textCombineUpright\":\"{}\",\"box-sizing\":\"{}\",\"boxSizing\":\"{}\",\"text-overflow\":\"{}\",\"textOverflow\":\"{}\",\"cursor\":\"{}\",\"caret-color\":\"{}\",\"caretColor\":\"{}\",\"outline-width\":\"{}\",\"outlineWidth\":\"{}\",\"outline-style\":\"{}\",\"outlineStyle\":\"{}\",\"outline-color\":\"{}\",\"outlineColor\":\"{}\",\"outline-offset\":\"{}px\",\"outlineOffset\":\"{}px\",\"font-size\":\"{}\",\"line-height\":\"{}\",\"lineHeight\":\"{}\",\"width\":\"{}\",\"height\":\"{}\",\"border-top-style\":\"{}\",\"border-top-color\":\"{}\",\"grid-auto-flow\":\"{}\",\"grid-template-columns\":\"{}\",\"grid-template-rows\":\"{}\",\"row-gap\":\"{}\",\"column-gap\":\"{}\",\"break-inside\":\"{}\",\"clip-path\":\"{}\",\"content-visibility\":\"{}\",\"counter-reset\":\"{}\",\"counter-increment\":\"{}\",\"scrollbar-width\":\"{}\",\"scrollbar-color\":\"{}\",\"view-transition-name\":\"{}\",\"will-change\":\"{}\",\"transition-property\":\"{}\",\"transition-duration\":\"{}\",\"transition-timing-function\":\"{}\",\"transition-delay\":\"{}\",\"scroll-snap-type\":\"{}\",\"scroll-padding-top\":\"{}\",\"scroll-snap-align\":\"{}\",\"scroll-snap-stop\":\"{}\",\"object-fit\":\"{}\",\"border-radius\":\"{}\",\"border-top-width\":\"{}\",\"border-left-width\":\"{}\",\"border-right-width\":\"{}\",\"border-bottom-width\":\"{}\",\"text-decoration\":\"{}\",\"list-style-type\":\"{}\",\"font-style\":\"{}\",\"font-family\":\"{}\",\"word-break\":\"{}\",\"white-space\":\"{}\",\"padding-top\":\"{}px\",\"paddingTop\":\"{}px\",\"padding-right\":\"{}px\",\"paddingRight\":\"{}px\",\"padding-bottom\":\"{}px\",\"paddingBottom\":\"{}px\",\"padding-left\":\"{}px\",\"paddingLeft\":\"{}px\",\"margin-top\":\"{}px\",\"marginTop\":\"{}px\",\"margin-right\":\"{}px\",\"marginRight\":\"{}px\",\"margin-bottom\":\"{}px\",\"marginBottom\":\"{}px\",\"margin-left\":\"{}px\",\"marginLeft\":\"{}px\"{} }}",
+            "{{\"display\":\"{}\",\"float\":\"{}\",\"clear\":\"{}\",\"color\":\"{}\",\"background-color\":\"{}\",\"background-image\":\"{}\",\"font-weight\":\"{}\",\"fontWeight\":\"{}\",\"direction\":\"{}\",\"unicode-bidi\":\"{}\",\"unicodeBidi\":\"{}\",\"writing-mode\":\"{}\",\"writingMode\":\"{}\",\"text-orientation\":\"{}\",\"textOrientation\":\"{}\",\"text-combine-upright\":\"{}\",\"textCombineUpright\":\"{}\",\"box-sizing\":\"{}\",\"boxSizing\":\"{}\",\"text-overflow\":\"{}\",\"textOverflow\":\"{}\",\"cursor\":\"{}\",\"caret-color\":\"{}\",\"caretColor\":\"{}\",\"outline-width\":\"{}\",\"outlineWidth\":\"{}\",\"outline-style\":\"{}\",\"outlineStyle\":\"{}\",\"outline-color\":\"{}\",\"outlineColor\":\"{}\",\"outline-offset\":\"{}px\",\"outlineOffset\":\"{}px\",\"font-size\":\"{}\",\"line-height\":\"{}\",\"lineHeight\":\"{}\",\"width\":\"{}\",\"height\":\"{}\",\"border-top-style\":\"{}\",\"border-top-color\":\"{}\",\"grid-auto-flow\":\"{}\",\"grid-template-columns\":\"{}\",\"grid-template-rows\":\"{}\",\"row-gap\":\"{}\",\"column-gap\":\"{}\",\"break-inside\":\"{}\",\"clip-path\":\"{}\",\"content-visibility\":\"{}\",\"counter-reset\":\"{}\",\"counter-increment\":\"{}\",\"scrollbar-width\":\"{}\",\"scrollbar-color\":\"{}\",\"view-transition-name\":\"{}\",\"will-change\":\"{}\",\"transition-property\":\"{}\",\"transition-duration\":\"{}\",\"transition-timing-function\":\"{}\",\"transition-delay\":\"{}\",\"scroll-snap-type\":\"{}\",\"scroll-padding-top\":\"{}\",\"scroll-snap-align\":\"{}\",\"scroll-snap-stop\":\"{}\",\"object-fit\":\"{}\",\"border-radius\":\"{}\",\"border-top-left-radius\":\"{}\",\"box-shadow\":\"{}\",\"border-image-source\":\"{}\",\"border-image-slice\":\"{}\",\"border-image-width\":\"{}\",\"border-image-outset\":\"{}\",\"border-image-repeat\":\"{}\",\"overflow\":\"{}\",\"border-top-width\":\"{}\",\"border-left-width\":\"{}\",\"border-right-width\":\"{}\",\"border-bottom-width\":\"{}\",\"text-decoration\":\"{}\",\"list-style-type\":\"{}\",\"font-style\":\"{}\",\"font-family\":\"{}\",\"word-break\":\"{}\",\"white-space\":\"{}\",\"padding-top\":\"{}px\",\"paddingTop\":\"{}px\",\"padding-right\":\"{}px\",\"paddingRight\":\"{}px\",\"padding-bottom\":\"{}px\",\"paddingBottom\":\"{}px\",\"padding-left\":\"{}px\",\"paddingLeft\":\"{}px\",\"margin-top\":\"{}px\",\"marginTop\":\"{}px\",\"margin-right\":\"{}px\",\"marginRight\":\"{}px\",\"margin-bottom\":\"{}px\",\"marginBottom\":\"{}px\",\"margin-left\":\"{}px\",\"marginLeft\":\"{}px\"{} }}",
             display,
         match style.float {
             crate::style::Float::Left => "left",
@@ -1206,6 +1299,14 @@ line_height_str,
         snap_stop_str,
         object_fit_str,
         border_radius_str,
+        border_top_left_radius_str,
+        box_shadow_str,
+        bi_source_str,
+        bi_slice_str,
+        bi_width_str,
+        bi_outset_str,
+        bi_repeat_str,
+        overflow_str,
         border_top_str,
         border_left_str,
         border_right_str,
@@ -1473,7 +1574,9 @@ line_height_str,
             {
                 let pre = style.white_space_pre;
                 let nowrap = style.white_space_nowrap;
-                if pre && nowrap {
+                if style.white_space_break_spaces {
+                    "break-spaces".to_string()
+                } else if pre && !nowrap {
                     "pre-wrap".to_string()
                 } else if pre {
                     "pre".to_string()
@@ -1486,7 +1589,9 @@ line_height_str,
             {
                 let pre = style.white_space_pre;
                 let nowrap = style.white_space_nowrap;
-                if pre && nowrap {
+                if style.white_space_break_spaces {
+                    "break-spaces".to_string()
+                } else if pre && !nowrap {
                     "pre-wrap".to_string()
                 } else if pre {
                     "pre".to_string()
@@ -2359,9 +2464,20 @@ style.font_style);
 
             // css-viewport-1 section 6: apply the pending #fragment scroll
             // now that the element rects exist (the pre-run ticks have no
-            // painter, so the layout only materialises here).
-            if let Some(fragment) = self.pending_fragment.take() {
-                self.scroll_to_fragment(&fragment);
+            // painter, so the layout only materialises here). A REMOTE page
+            // loads asynchronously: the fragment stays pending until the
+            // document is final, or it would resolve against the
+            // placeholder document and be consumed before the real
+            // content (the acid2's test.html#top).
+            let page_loading = self
+                .url_loader
+                .as_ref()
+                .map(|loader| !loader.html_loaded)
+                .unwrap_or(false);
+            if !page_loading {
+                if let Some(fragment) = self.pending_fragment.take() {
+                    self.scroll_to_fragment(&fragment);
+                }
             }
 
             self.set_viewport(viewport);
@@ -3013,10 +3129,13 @@ style.font_style);
                         } else {
                             bg.origin
                         };
+                        let (pos_px_x, pos_px_y) = bg.position_px;
                         let origin_x = org_x
+                            + pos_px_x.round() as i32
                             + (((org_w.max(1) as f32) - tile_w) * pos_x / 100.0).round() as i32;
 
                         let origin_y = org_y
+                            + pos_px_y.round() as i32
                             + (((org_h.max(1) as f32) - tile_h) * pos_y / 100.0).round() as i32;
                         let repeat_x = bg.repeat == 0 || bg.repeat == 2;
                         let repeat_y = bg.repeat == 0 || bg.repeat == 3;
@@ -3059,83 +3178,175 @@ style.font_style);
                             // windows painter creates a full D2D bitmap per
                             // draw_image — 1152 tiles/frame starved the
                             // window message loop (Application Hang 1002).
-                            let comp_w = org_w.max(1).min(2048);
-                            let comp_h = org_h.max(1).min(2048);
-                            let cache_key = (
-                                std::sync::Arc::as_ptr(&bg.image) as usize,
-                                comp_w as u32,
-                                comp_h as u32,
-                            );
-                            let comp_image: Option<
-                                std::sync::Arc<crate::image::Argb32Image>,
-                            > = self.tile_composite_cache.get(&cache_key).cloned();
-                            let comp_image = match comp_image {
-                                Some(image) => Some(image),
-                                None => {
-                                    let mut comp: Vec<u8> = vec![
-                                        0;
-                                        comp_w as usize * comp_h as usize * 4
-                                    ];
-                                    let src_stride = bg.image.row_stride_bytes();
-                                    let src_w = bg.image.width as usize;
-                                    let src_h = bg.image.height as usize;
-                                    for ty in (0..comp_h as usize)
-                                        .step_by(image_h.max(1) as usize)
-                                    {
-                                        for tx in (0..comp_w as usize)
-                                            .step_by(image_w.max(1) as usize)
-                                        {
-                                            let copy_w = (image_w as usize)
-                                                .min(comp_w as usize - tx)
-                                                .min(src_w);
-                                            let copy_h = (image_h as usize)
-                                                .min(comp_h as usize - ty)
-                                                .min(src_h);
-                                            for row_b in 0..copy_h {
-                                                let src_row = &bg.image.data
-                                                    [(row_b % src_h) * src_stride
-                                                        ..(row_b % src_h) * src_stride
-                                                            + copy_w * 4];
-                                                let dst_off = (ty + row_b)
-                                                    * comp_w as usize
-                                                    * 4
-                                                    + tx * 4;
-                                                comp[dst_off..dst_off + copy_w * 4]
-                                                    .copy_from_slice(src_row);
-                                            }
+                        // The compose region: the painting area (clip)
+                        // intersected with the positioning area and the
+                        // viewport. A fixed attachment's positioning area IS
+                        // the viewport (SCREEN space): the element's clip is
+                        // recorded in DOCUMENT coordinates and must convert
+                        // to screen (the scroll moves the element, not the
+                        // viewport-anchored tiles) — the acid2's scrolled
+                        // page had clip y=2718 intersect the 0..960 viewport
+                        // to an empty region and every tile vanished. The
+                        // scroll attachment works in document space on both
+                        // sides (no viewport cap: the pushed clip crops the
+                        // invisible part).
+                        let (clip_x0, clip_y0, clip_w0, clip_h0) = bg.clip;
+                        let clip_y0 = if bg.attachment == 1 && fixed_depth == 0 {
+                            clip_y0.saturating_sub(scroll_y_px)
+                        } else {
+                            clip_y0
+                        };
+                        let cx0 = clip_x0.max(org_x).max(0);
+                        let cy0 = clip_y0.max(org_y).max(0);
+                        let mut cx1 = clip_x0
+                            .saturating_add(clip_w0)
+                            .min(org_x.saturating_add(org_w));
+                        let mut cy1 = clip_y0
+                            .saturating_add(clip_h0)
+                            .min(org_y.saturating_add(org_h));
+                        if bg.attachment == 1 || fixed_depth > 0 {
+                            cx1 = cx1.min(viewport_width_px);
+                            cy1 = cy1.min(viewport_height_px);
+                        }
+                        let comp_w = cx1.saturating_sub(cx0).min(2048);
+                        let comp_h = cy1.saturating_sub(cy0).min(2048);
+                        if comp_w <= 0 || comp_h <= 0 {
+                            // Nothing of the grid shows through this clip.
+                            painter.pop_clip()?;
+                            continue;
+                        }
+                        let tile_w_i = image_w.max(1);
+                        let tile_h_i = image_h.max(1);
+                        let phase_x = (cx0 - origin_x).rem_euclid(tile_w_i);
+                        let phase_y = (cy0 - origin_y).rem_euclid(tile_h_i);
+                        // The compose renders at DEVICE resolution: the tile
+                        // grid at a fractional device size (2 CSS px = 2.5
+                        // device px at 125% scaling) must blend at the square
+                        // edges — the orange-yellow pattern modern browsers
+                        // show (the reference's olive pixels); a CSS-px
+                        // compose with a NEAREST upscale lost the blends.
+                        let dscale = painter.device_scale().max(0.25);
+                        let comp_w_dev =
+                            ((comp_w as f32) * dscale).round().max(1.0) as i32;
+                        let comp_h_dev =
+                            ((comp_h as f32) * dscale).round().max(1.0) as i32;
+                        let cache_key = (
+                            std::sync::Arc::as_ptr(&bg.image) as usize,
+                            cx0,
+                            cy0,
+                            comp_w,
+                            comp_h,
+                            phase_x,
+                            phase_y,
+                            (dscale * 1024.0).round() as i32,
+                        );
+                        let comp_image: Option<
+                            std::sync::Arc<crate::image::Argb32Image>,
+                        > = self.tile_composite_cache.get(&cache_key).cloned();
+                        let comp_image = match comp_image {
+                            Some(image) => Some(image),
+                            None => {
+                                let mut comp: Vec<u8> = vec![
+                                    0;
+                                    comp_w_dev as usize
+                                        * comp_h_dev as usize
+                                        * 4
+                                ];
+                                let src_stride = bg.image.row_stride_bytes();
+                                let src_w = bg.image.width.max(1) as usize;
+                                let src_h = bg.image.height.max(1) as usize;
+                                let src_w_f = src_w as f32;
+                                let src_h_f = src_h as f32;
+                                let tile_w_f = tile_w_i as f32;
+                                let tile_h_f = tile_h_i as f32;
+                                for dty in 0..comp_h_dev {
+                                    let css_y = cy0 as f32
+                                        + (dty as f32 + 0.5) / dscale;
+                                    let ty_pos = (css_y
+                                        - origin_y as f32)
+                                        .rem_euclid(tile_h_f);
+                                    let sy = ty_pos / tile_h_f * src_h_f;
+                                    let y0i =
+                                        (sy.floor() as usize) % src_h;
+                                    let y1i = (y0i + 1) % src_h;
+                                    let fy = sy - sy.floor();
+                                    let row0 = &bg.image.data
+                                        [y0i * src_stride
+                                            ..y0i * src_stride + src_w * 4];
+                                    let row1 = &bg.image.data
+                                        [y1i * src_stride
+                                            ..y1i * src_stride + src_w * 4];
+                                    for dtx in 0..comp_w_dev {
+                                        let css_x = cx0 as f32
+                                            + (dtx as f32 + 0.5) / dscale;
+                                        let tx_pos = (css_x
+                                            - origin_x as f32)
+                                            .rem_euclid(tile_w_f);
+                                        let sx = tx_pos / tile_w_f * src_w_f;
+                                        let x0i =
+                                            (sx.floor() as usize) % src_w;
+                                        let x1i = (x0i + 1) % src_w;
+                                        let fx = sx - sx.floor();
+                                        let dst_off = (dty as usize
+                                            * comp_w_dev as usize
+                                            + dtx as usize)
+                                            * 4;
+                                        // Bilinear over the premultiplied
+                                        // channels: the transparent/black
+                                        // neighbour blends the yellow edge
+                                        // (the checker's sub-pixel look).
+                                        for ch in 0..4 {
+                                            let p00 =
+                                                row0[x0i * 4 + ch] as f32;
+                                            let p10 =
+                                                row0[x1i * 4 + ch] as f32;
+                                            let p01 =
+                                                row1[x0i * 4 + ch] as f32;
+                                            let p11 =
+                                                row1[x1i * 4 + ch] as f32;
+                                            let top =
+                                                p00 + (p10 - p00) * fx;
+                                            let bottom =
+                                                p01 + (p11 - p01) * fx;
+                                            let v = top
+                                                + (bottom - top) * fy;
+                                            comp[dst_off + ch] =
+                                                v.round().clamp(0.0, 255.0)
+                                                    as u8;
                                         }
-                                    }
-                                    match crate::image::Argb32Image::new(
-                                        comp_w as u32,
-                                        comp_h as u32,
-                                        comp,
-                                    ) {
-                                        Ok(image) => {
-                                            let image = std::sync::Arc::new(image);
-                                            if self.tile_composite_cache.len() > 32 {
-                                                self.tile_composite_cache.clear();
-                                            }
-                                            self.tile_composite_cache
-                                                .insert(cache_key, image.clone());
-                                            Some(image)
-                                        }
-                                        Err(_) => None,
                                     }
                                 }
-                            };
-                            if let Some(image) = comp_image {
-                                let comp_ty = if fixed_depth > 0 || bg.attachment == 1 {
-                                    origin_y
-                                } else {
-                                    origin_y.saturating_sub(scroll_y_px)
-                                };
-                                painter.draw_image(
-                                    origin_x, comp_ty, comp_w, comp_h, &image, 255,
-                                )?;
-                                painter.pop_clip()?;
-                                continue;
+                                match crate::image::Argb32Image::new(
+                                    comp_w_dev as u32,
+                                    comp_h_dev as u32,
+                                    comp,
+                                ) {
+                                    Ok(image) => {
+                                        let image = std::sync::Arc::new(image);
+                                        if self.tile_composite_cache.len() > 32 {
+                                            self.tile_composite_cache.clear();
+                                        }
+                                        self.tile_composite_cache
+                                            .insert(cache_key, image.clone());
+                                        Some(image)
+                                    }
+                                    Err(_) => None,
+                                }
                             }
+                        };
+                        if let Some(image) = comp_image {
+                            let comp_ty = if fixed_depth > 0 || bg.attachment == 1 {
+                                cy0
+                            } else {
+                                cy0.saturating_sub(scroll_y_px)
+                            };
+                            painter.draw_image(
+                                cx0, comp_ty, comp_w, comp_h, &image, 255,
+                            )?;
+                            painter.pop_clip()?;
+                            continue;
                         }
+                    }
                         for row in 0..rows {
                             for col in 0..cols {
                                 let tx = origin_x + col * image_w;
@@ -4100,6 +4311,10 @@ impl crate::app::App for BrowserApp {
             .unwrap_or(false);
         BrowserApp::update_slider_hover(self, x_px, y_px, viewport);
         if hover_changed {
+            // The :hover-dependent pseudo rules (.nose div:hover :before)
+            // match/unmatch with the chain: re-expand so the synthetic
+            // pseudo elements' style attributes carry the hover rules.
+            self.styles.expand_pseudo_elements(&mut self.document);
             // Let the page's getComputedStyle observer see the hover state too
             // (the layout paint already uses the hover computed style).
             self.sync_computed_styles();

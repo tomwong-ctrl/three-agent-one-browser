@@ -1339,6 +1339,18 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
+            // css-syntax-3: a backslash escapes the next character — the
+            // acid2's `error: \}; background: yellow;` carries a literal '}'
+            // inside the declaration value, which must never close the
+            // block (the rule's real '}' comes after `background: yellow;`).
+            if ch == '\\' {
+                self.cursor += 1;
+                if let Some(esc) = self.peek_char() {
+                    self.cursor += esc.len_utf8();
+                }
+                continue;
+            }
+
             self.cursor += ch.len_utf8();
             match ch {
                 '{' => depth = depth.saturating_add(1),
@@ -1426,8 +1438,20 @@ fn parse_selector(selector: &str) -> Selector {
             }
             let is_comb = ch == '>' || ch == '+' || ch == '~';
             // "+" also appears inside nth-child(2n+1) — only a top-level
-            // combinator has whitespace (or string start) on its left.
-            if is_comb && prev_ws {
+            // combinator has whitespace (or string start) on its left. The
+            // child/sibling combinators (`>`, `~`) never appear inside a
+            // functional pseudo's arguments, so they pad UNCONDITIONALLY:
+            // the standard glue form `.a>div` must tokenize like `.a > div`.
+            // "+" also appears inside nth-child(2n+1) — only a top-level
+            // combinator has whitespace (or string start) on its left. The
+            // child/sibling combinators (`>`, `~`) never appear inside a
+            // functional pseudo's arguments, so they pad UNCONDITIONALLY:
+            // the standard glue form `.a>div` must tokenize like
+            // `.a > div` — EXCEPT `~=` (the attribute operator, the acid2's
+            // [class~=one]), which must stay glued to its '='.
+            let tilde_attr = ch == '~'
+                && chars.get(i + 1).map(|c| *c == '=').unwrap_or(false);
+            if is_comb && (prev_ws || ch != '+') && !tilde_attr {
                 out.push(' ');
                 out.push(ch);
                 out.push(' ');

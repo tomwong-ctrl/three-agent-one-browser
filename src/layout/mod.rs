@@ -578,45 +578,70 @@ fn element_sequence_map(document: &Document) -> HashMap<usize, i32> {
 /// the positioned spans follow in their original relative order.
 fn reorder_positioned_tail(
     list: &mut crate::render::DisplayList,
-    spans: Vec<(usize, usize)>,
+    spans: Vec<(usize, usize, i32)>,
     canvas_image_commands: &mut Vec<usize>,
 ) {
     if spans.is_empty() {
         return;
     }
+    if std::env::var_os("OAB_CSS_DEBUG").is_some() {
+        eprintln!(
+            "[reorder] spans={:?}\ntotal={}",
+            spans,
+            list.commands.len()
+        );
+    }
     let total = list.commands.len();
+    // css2.1 appendix E / css-position-3 section 8: the positioned runs
+    // paint in ascending z-index (stable = tree order within a level). A
+    // nested run rides inside its ancestor's run (one stacking context) —
+    // merge by start first, then order the merged runs by (z, start).
     let mut spans = spans;
-    spans.sort_by_key(|(a, _)| *a);
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (a, b) in spans {
+    spans.sort_by_key(|&(a, _, _)| a);
+    // Only OVERLAPPING runs merge (a nested run rides its ancestor's
+    // stacking context). Merely ADJACENT runs stay separate — two
+    // siblings at z 0 and z 2 must sort independently (an adjacency
+    // merge would paint the z-0 sibling's subtree after the z-2 one).
+    let mut merged: Vec<(usize, usize, i32)> = Vec::new();
+    for (a, b, z) in spans {
         match merged.last_mut() {
-            Some((_, last_end)) if a <= *last_end => {
+            Some((_, last_end, _)) if a < *last_end => {
                 if b > *last_end {
                     *last_end = b;
                 }
             }
-            _ => merged.push((a, b)),
+            _ => merged.push((a, b, z)),
         }
     }
     let mut in_span = vec![false; total];
-    for (a, b) in &merged {
+    let mut span_of = vec![usize::MAX; total];
+    for (si, (a, b, _)) in merged.iter().enumerate() {
         for idx in *a..*b {
             in_span[idx] = true;
+            span_of[idx] = si;
         }
     }
     let commands = std::mem::take(&mut list.commands);
     // The old->new mapping for the canvas index remapping.
-    let mut old_to_new: Vec<usize> = Vec::with_capacity(total);
-    let mut tail_commands: Vec<crate::render::DisplayCommand> = Vec::new();
+    let mut old_to_new: Vec<usize> = vec![usize::MAX; total];
     let mut head_commands: Vec<crate::render::DisplayCommand> = Vec::with_capacity(total);
+    let mut span_commands: Vec<Vec<crate::render::DisplayCommand>> =
+        (0..merged.len()).map(|_| Vec::new()).collect();
     for (idx, cmd) in commands.into_iter().enumerate() {
         if in_span[idx] {
-            // The span commands move to the tail in order; record a
-            // placeholder to keep the mapping simple.
-            old_to_new.push(usize::MAX);
-            tail_commands.push(cmd);
+            span_commands[span_of[idx]].push(cmd);
         } else {
-            old_to_new.push(head_commands.len());
+            old_to_new[idx] = head_commands.len();
+            head_commands.push(cmd);
+        }
+    }
+    // The tail assembles in (z, start) order.
+    let mut order: Vec<usize> = (0..merged.len()).collect();
+    order.sort_by_key(|&si| (merged[si].2, merged[si].0));
+    for si in order {
+        let (a, _, _) = merged[si];
+        for (k, cmd) in span_commands[si].drain(..).enumerate() {
+            old_to_new[a + k] = head_commands.len();
             head_commands.push(cmd);
         }
     }
@@ -626,7 +651,6 @@ fn reorder_positioned_tail(
             *c = old_to_new[*c];
         }
     }
-    head_commands.extend(tail_commands);
     list.commands = head_commands;
 }
 
@@ -682,11 +706,34 @@ pub fn layout_document(
         root_element_key: 0,
         quote_depth: std::cell::Cell::new(0),
         positioned_spans: Vec::new(),
+        inline_layer_pause: 0,
+        inline_layer_buffers: Vec::new(),
         border_splices: Vec::new(),
     };
     let document_height_px = engine.layout_document(document)?;
     // css2.1 appendix E: splice each recorded border command range back
     // to before its subtree (the spans and canvas indices are final here).
+    // The root boundary: the inline runs that reached here replay above
+    // every block background and float of the root stacking context.
+    for deferred in std::mem::take(&mut engine.inline_layer_buffers) {
+        let replay_offset = engine.list.commands.len();
+        for (p, s, e) in engine.border_splices
+            [deferred.border_splice_base..deferred.border_splice_end]
+            .iter_mut()
+        {
+            *p += replay_offset;
+            *s += replay_offset;
+            *e += replay_offset;
+        }
+        for c in engine.canvas_image_commands
+            [deferred.canvas_base..deferred.canvas_end]
+            .iter_mut()
+        {
+            *c += replay_offset;
+        }
+        engine.list.commands.extend(deferred.commands);
+        engine.link_regions.extend(deferred.links);
+    }
     apply_border_splices(
         &mut engine.list,
         &mut engine.positioned_spans,
@@ -815,7 +862,16 @@ pub(crate) struct LayoutEngine<'a> {
     /// layout_positioned_box and reordered to the DL tail at the
     /// end of layout_document (stacking order: positioned elements
     /// paint after in-flow content).
-    positioned_spans: Vec<(usize, usize)>,
+    positioned_spans: Vec<(usize, usize, i32)>,
+    /// Nonzero while laying out a subtree whose commands must NOT join
+    /// the container's buffered inline layer (float subtrees paint
+    /// atomically with their own run).
+    inline_layer_pause: usize,
+    /// The inline runs handed up by non-boundary descendants (css2.1
+    /// appendix E step 5): they replay at the nearest stacking-context
+    /// boundary (positioned run, float, opacity/transform group, relative
+    /// span) or at the root, above every block background and float.
+    inline_layer_buffers: Vec<DeferredFloatPaint>,
     /// css2.1 appendix E: (insert_pos, border_start, border_end) command
     /// ranges to splice before their subtree at the end of layout.
     border_splices: Vec<(usize, usize, usize)>,
@@ -824,9 +880,27 @@ pub(crate) struct LayoutEngine<'a> {
 /// Applies the recorded border splices (css2.1 appendix E): each border
 /// command range moves to its insert position; all recorded indices
 /// (spans, canvas images, patch targets) are shifted consistently.
+/// One buffered command run (a float subtree or an inline run) laid out
+/// against a swapped-out command list: the commands replay after the
+/// container's block backgrounds. The border_splices/canvas ranges index
+/// the engine-wide vecs and hold BUFFER-relative command indices that
+/// shift by the replay offset.
+struct DeferredFloatPaint {
+    commands: Vec<DisplayCommand>,
+    links: Vec<LinkHitRegion>,
+    /// The border_splices range recorded against this buffered
+    /// list: [base..end) shift by the replay offset.
+    border_splice_base: usize,
+    border_splice_end: usize,
+    /// The canvas_image_commands range recorded against this
+    /// buffered list (buffer-relative indices; shifted at replay).
+    canvas_base: usize,
+    canvas_end: usize,
+}
+
 fn apply_border_splices(
     list: &mut crate::render::DisplayList,
-    positioned_spans: &mut Vec<(usize, usize)>,
+    positioned_spans: &mut Vec<(usize, usize, i32)>,
     canvas_image_commands: &mut Vec<usize>,
     border_splices: &mut Vec<(usize, usize, usize)>,
     shadow_patch_indices: &mut Vec<usize>,
@@ -854,30 +928,39 @@ fn apply_border_splices(
         if n == 0 || insert_pos >= border_start {
             continue;
         }
-        let shift = |idx: &mut usize| {
-            // Indices inside the moved border range ride along with it:
-            // new = insert_pos + (idx - border_start).
+        // A command index inside the moved border range rides along with
+        // it: new = insert_pos + (idx - border_start). A range END is
+        // exclusive: an end exactly at border_start excludes the border,
+        // so it shifts with the pre-border tail instead of riding.
+        let shift_start = |idx: &mut usize| {
             if *idx >= border_start && *idx < border_end {
                 *idx = insert_pos + (*idx - border_start);
             } else if *idx >= insert_pos && *idx < border_start {
                 *idx += n;
             }
-            // Indices >= border_end are already past the move.
         };
-        for (a, b) in positioned_spans.iter_mut() {
-            shift(a);
-            shift(b);
+        let shift_end = |idx: &mut usize| {
+            if *idx > border_start && *idx < border_end {
+                *idx = insert_pos + (*idx - border_start);
+            } else if *idx >= insert_pos && *idx <= border_start {
+                *idx += n;
+            }
+        };
+        for (a, b, _) in positioned_spans.iter_mut() {
+            shift_start(a);
+            shift_end(b);
         }
+
         for c in canvas_image_commands.iter_mut() {
             if *c != usize::MAX {
-                shift(c);
+                shift_start(c);
             }
         }
         for c in shadow_patch_indices.iter_mut() {
-            shift(c);
+            shift_start(c);
         }
         for c in bg_group_patch_indices.iter_mut() {
-            shift(c);
+            shift_start(c);
         }
         let cmds = &mut list.commands;
         let border: Vec<_> = cmds.drain(border_start..border_end).collect();
@@ -1076,6 +1159,19 @@ impl LayoutEngine<'_> {
         if paint && style.opacity == 0 {
             paint = false;
         }
+        // css-position-3 section 8 / css2.1 appendix E: a relatively
+        // positioned box paints in the positioned-descendants layer, after
+        // the in-flow content of its stacking context. The box is laid out
+        // in flow (its siblings never move), so its command span is
+        // recorded here for the end-of-layout stacking reorder — the same
+        // treatment layout_positioned_box gives absolute/fixed boxes.
+        // The z-index itself sorts inside each parent's deferred-positioned
+        // pass; relative siblings join the tail in tree order.
+        let relative_span_start = if paint && style.position == Position::Relative {
+            Some(self.list.commands.len())
+        } else {
+            None
+        };
         let opacity = style.opacity;
         let needs_opacity_group = paint && opacity < 255;
         if needs_opacity_group {
@@ -1463,15 +1559,25 @@ let border_box = Rect {
         // its border-bottom band).
         let border_insert_pos = self.list.commands.len();
 
-        let clip_x = style.overflow_hidden || style.overflow_x_hidden == Some(true);
-        let clip_y = style.overflow_hidden || style.overflow_y_hidden == Some(true);
+        // css-overflow-3 section 3: scroll/auto clip just like hidden
+        // (the scrollable overflow still clips the painted content).
+        let clips_all = style.overflow_hidden || style.overflow_scroll;
+        let clip_x = clips_all || style.overflow_x_hidden == Some(true);
+        let clip_y = clips_all || style.overflow_y_hidden == Some(true);
         let clip_x = clip_x || style.contain_paint;
         let clip_y = clip_y || style.contain_paint;
         let clip_index = if paint && (clip_x || clip_y) {
-            if std::env::var("OAB_TRACE").is_ok() && !element.attributes.classes.is_empty() {
+            if std::env::var("OAB_TRACE").is_ok() {
                 std::eprintln!(
-                    "[clipx] classes={:?} content={}x{} @ {},{}",
-                    element.attributes.classes,
+                    "[clipx] name={} clH={} clS={} clP={} clSz={} oH={} oXH={:?} oYH={:?} content={}x{} @ {},{}",
+                    element.name,
+                    style.contain_layout,
+                    style.contain_style,
+                    style.contain_paint,
+                    style.contain_size,
+                    style.overflow_hidden,
+                    style.overflow_x_hidden,
+                    style.overflow_y_hidden,
                     content_box.width,
                     content_box.height,
                     content_box.x,
@@ -1582,6 +1688,12 @@ let border_box = Rect {
                         paint,
                         Some(&mut deferred_positioned),
                         edge_collapse,
+                        // An opacity/transform group or a relative span
+                        // captures its subtree atomically: its inline runs
+                        // replay here, not at an ancestor.
+                        needs_opacity_group
+                            || paint_matrix.is_some()
+                            || relative_span_start.is_some(),
                     )?;
                     flow_trailing = trailing;
                     height
@@ -1721,15 +1833,23 @@ let border_box = Rect {
         );
 
         // Absolutely positioned children are out of flow: lay them out now that
-        // this box's real border height is known, against its padding box.
+        // this box's real border height is known, against its padding box —
+        // but ONLY when this box is itself positioned (css-position-3 §3:
+        // the containing block is the nearest ancestor with position !=
+        // static; a static box is transparent to the CB chain and the
+        // children resolve against the next outer positioned ancestor or
+        // the initial containing block).
         if !deferred_positioned.is_empty() {
-            self.push_positioned_containing_block(
-                Rect {
-                    height: border_height,
-                    ..border_box
-                },
-                border,
-            );
+            let is_positioned = style.position != Position::Static;
+            if is_positioned {
+                self.push_positioned_containing_block(
+                    Rect {
+                        height: border_height,
+                        ..border_box
+                    },
+                    border,
+                );
+            }
             ancestors.push(element);
             // z-index: positioned siblings paint in ascending z order (a
             // stable sort keeps document order within the same z level).
@@ -1739,7 +1859,9 @@ let border_box = Rect {
                 self.layout_positioned_box(el, &style, ancestors, containing, paint)?;
             }
             ancestors.pop();
-            self.positioned_containing_blocks.pop();
+            if is_positioned {
+                self.positioned_containing_blocks.pop();
+            }
         }
 
         // Close the overflow clip before the border: the border paints in
@@ -1828,6 +1950,26 @@ let border_box = Rect {
             self.list.commands.push(DisplayCommand::PopTransform);
         }
 
+        if let Some(span_start) = relative_span_start {
+            let span_end = self.list.commands.len();
+            if span_end > span_start {
+                self.positioned_spans
+                    .push((span_start, span_end, style.z_index));
+                if std::env::var_os("OAB_CSS_DEBUG").is_some() {
+                    let name = element
+                        .attributes
+                        .classes
+                        .first()
+                        .map(|c| c.as_str())
+                        .unwrap_or(element.name.as_str());
+                    std::eprintln!(
+                        "[relspan] {} {}..{} z={}",
+                        name, span_start, span_end, style.z_index
+                    );
+                }
+            }
+        }
+
         // css2.1 section 8.3.1: the box's bottom margin collapses with its
         // last in-flow child's bottom margin when the box has auto height,
         // zero min-height and no bottom border/padding — the escaped chain
@@ -1875,7 +2017,6 @@ let border_box = Rect {
         containing: Rect,
         paint: bool,
     ) -> Result<(), String> {
-        eprintln!("[PB] positioned box: el={} pos={:?}", element.name, style.position);
         if style.display == Display::None {
             return Ok(());
         }
@@ -2343,7 +2484,9 @@ let border = style.effective_border_width();
             }
         }
 
-        let clip_index = if paint && (style.overflow_hidden || style.contain_paint) {
+        let clip_index = if paint
+            && (style.overflow_hidden || style.overflow_scroll || style.contain_paint)
+        {
             if std::env::var("OAB_TRACE").is_ok() && !element.attributes.classes.is_empty() {
                 std::eprintln!(
                     "[clipx] classes={:?} content={}x{} @ {},{}",
@@ -2423,6 +2566,9 @@ let border = style.effective_border_width();
                     paint,
                     Some(&mut deferred_positioned),
                     false,
+                    // A positioned run paints atomically: its subtree's
+                    // inline runs replay at its end.
+                    true,
                 )
                 .map(|(h, _)| h)?;
                 // css2.1 section 9.5.1: a BFC contains its floats.
@@ -2553,15 +2699,20 @@ let border = style.effective_border_width();
         );
 
         // Same out-of-flow rule as block boxes: lay positioned children against
-        // the final padding box (which top/bottom stretching may have grown).
+        // the final padding box — but ONLY when this box is itself
+        // positioned (css-position-3 §3; the same R118 rule as the block
+        // path: a static box is transparent to the CB chain).
         if !deferred_positioned.is_empty() {
-            self.push_positioned_containing_block(
-                Rect {
-                    height: border_height,
-                    ..border_box
-                },
-                border,
-            );
+            let is_positioned = style.position != Position::Static;
+            if is_positioned {
+                self.push_positioned_containing_block(
+                    Rect {
+                        height: border_height,
+                        ..border_box
+                    },
+                    border,
+                );
+            }
             ancestors.push(element);
             // z-index: positioned siblings paint in ascending z order (a
             // stable sort keeps document order within the same z level).
@@ -2571,7 +2722,9 @@ let border = style.effective_border_width();
                 self.layout_positioned_box(el, &style, ancestors, containing, paint)?;
             }
             ancestors.pop();
-            self.positioned_containing_blocks.pop();
+            if is_positioned {
+                self.positioned_containing_blocks.pop();
+            }
         }
 
         // Patch the css2.1 clip's bottom edge now that the height is known,
@@ -2640,8 +2793,11 @@ let border = style.effective_border_width();
         // css2.1 Appendix E: record this positioned run's span for the
         // end-of-layout stacking reorder.
         if self.list.commands.len() > positioned_span_start {
-            self.positioned_spans
-                .push((positioned_span_start, self.list.commands.len()));
+            self.positioned_spans.push((
+                positioned_span_start,
+                self.list.commands.len(),
+                style.z_index,
+            ));
         }
 
         Ok(())
@@ -3031,17 +3187,8 @@ let border = style.effective_border_width();
         paint: bool,
         mut positioned_out: Option<&mut Vec<(&'doc Element, ComputedStyle)>>,
         edge_collapse_allowed: bool,
+        boundary: bool,
     ) -> Result<(i32, i32), String> {
-        struct DeferredFloatPaint {
-            commands: Vec<DisplayCommand>,
-            links: Vec<LinkHitRegion>,
-            /// The border_splices range recorded against this buffered
-            /// list: [base..end) shift by the replay offset; later
-            /// floats' splices hold main-list indices and must not move.
-            border_splice_base: usize,
-            border_splice_end: usize,
-        }
-
         let inherited_link_href = ancestors.iter().rev().find_map(|ancestor| {
             if ancestor.name != "a" {
                 return None;
@@ -3058,6 +3205,11 @@ let border = style.effective_border_width();
         let mut floats: Vec<floats::FloatPlacement> = Vec::new();
         let mut max_float_bottom = cursor_y;
         let mut deferred_floats: Vec<DeferredFloatPaint> = Vec::new();
+        // css2.1 appendix E step 5: the inline runs buffer and replay
+        // after the floats, above every block background of the container
+        // (the runs were laid out in flow order for the cursor/float
+        // bookkeeping; only their command emission defers).
+        let mut deferred_inlines: Vec<DeferredFloatPaint> = Vec::new();
 
         // css2.1 section 8.3.1: the adjoining-margin state. `pending_bottom`
         // carries the collapsed bottom-margin chain of the in-flow content
@@ -3142,6 +3294,21 @@ let border = style.effective_border_width();
                             let (flow_box, new_y) =
                                 floats::flow_area_at_y(&floats, content_box, cursor_y);
                             cursor_y = new_y;
+                            // The run's commands buffer and replay after the
+                            // floats (appendix E step 5). Paused subtrees
+                            // (floats/positioned) paint with their own run.
+                            let buffer_inline = self.inline_layer_pause == 0;
+                            let mut saved_commands = Vec::new();
+                            let mut saved_links = Vec::new();
+                            let canvas_base = self.canvas_image_commands.len();
+                            let border_splice_base = self.border_splices.len();
+                            if buffer_inline {
+                                std::mem::swap(
+                                    &mut self.list.commands,
+                                    &mut saved_commands,
+                                );
+                                std::mem::swap(&mut self.link_regions, &mut saved_links);
+                            }
                             let height = inline::layout_inline_nodes_with_link(
                                 self,
                                 &inline_nodes,
@@ -3152,6 +3319,21 @@ let border = style.effective_border_width();
                                 paint,
                                 inherited_link_href.clone(),
                             )?;
+                            if buffer_inline {
+                                deferred_inlines.push(DeferredFloatPaint {
+                                    commands: std::mem::take(&mut self.list.commands),
+                                    links: std::mem::take(&mut self.link_regions),
+                                    border_splice_base,
+                                    border_splice_end: self.border_splices.len(),
+                                    canvas_base,
+                                    canvas_end: self.canvas_image_commands.len(),
+                                });
+                                std::mem::swap(
+                                    &mut self.list.commands,
+                                    &mut saved_commands,
+                                );
+                                std::mem::swap(&mut self.link_regions, &mut saved_links);
+                            }
                             cursor_y = cursor_y.saturating_add(height);
                             inline_nodes.clear();
                             // A line box blocks margin collapsing.
@@ -3166,6 +3348,11 @@ let border = style.effective_border_width();
                         // The splices appended AFTER this point belong to
                         // the float's buffered list and shift at replay.
                         let border_splice_base = self.border_splices.len();
+                        let canvas_base = self.canvas_image_commands.len();
+                        // The float's subtree paints atomically with the
+                        // float run: inline runs inside it must not join
+                        // the container's hoisted inline layer.
+                        self.inline_layer_pause += 1;
 
                         // css2.1 section 8.3.1: floats do not collapse with
                         // anything — the float sits at the flow position
@@ -3187,8 +3374,11 @@ let border = style.effective_border_width();
                             links: std::mem::take(&mut self.link_regions),
                             border_splice_base,
                             border_splice_end: self.border_splices.len(),
+                            canvas_base,
+                            canvas_end: self.canvas_image_commands.len(),
                         });
 
+                        self.inline_layer_pause -= 1;
                         std::mem::swap(&mut self.list.commands, &mut saved_commands);
                         std::mem::swap(&mut self.link_regions, &mut saved_links);
                         max_float_bottom = max_float_bottom.max(placement.rect.bottom());
@@ -3212,6 +3402,21 @@ let border = style.effective_border_width();
                             let (flow_box, new_y) =
                                 floats::flow_area_at_y(&floats, content_box, cursor_y);
                             cursor_y = new_y;
+                            // The run's commands buffer and replay after the
+                            // floats (appendix E step 5). Paused subtrees
+                            // (floats/positioned) paint with their own run.
+                            let buffer_inline = self.inline_layer_pause == 0;
+                            let mut saved_commands = Vec::new();
+                            let mut saved_links = Vec::new();
+                            let canvas_base = self.canvas_image_commands.len();
+                            let border_splice_base = self.border_splices.len();
+                            if buffer_inline {
+                                std::mem::swap(
+                                    &mut self.list.commands,
+                                    &mut saved_commands,
+                                );
+                                std::mem::swap(&mut self.link_regions, &mut saved_links);
+                            }
                             let height = inline::layout_inline_nodes_with_link(
                                 self,
                                 &inline_nodes,
@@ -3222,6 +3427,21 @@ let border = style.effective_border_width();
                                 paint,
                                 inherited_link_href.clone(),
                             )?;
+                            if buffer_inline {
+                                deferred_inlines.push(DeferredFloatPaint {
+                                    commands: std::mem::take(&mut self.list.commands),
+                                    links: std::mem::take(&mut self.link_regions),
+                                    border_splice_base,
+                                    border_splice_end: self.border_splices.len(),
+                                    canvas_base,
+                                    canvas_end: self.canvas_image_commands.len(),
+                                });
+                                std::mem::swap(
+                                    &mut self.list.commands,
+                                    &mut saved_commands,
+                                );
+                                std::mem::swap(&mut self.link_regions, &mut saved_links);
+                            }
                             cursor_y = cursor_y.saturating_add(height);
                             inline_nodes.clear();
                         }
@@ -3321,6 +3541,21 @@ let border = style.effective_border_width();
                             let (flow_box, new_y) =
                                 floats::flow_area_at_y(&floats, content_box, cursor_y);
                             cursor_y = new_y;
+                            // The run's commands buffer and replay after the
+                            // floats (appendix E step 5). Paused subtrees
+                            // (floats/positioned) paint with their own run.
+                            let buffer_inline = self.inline_layer_pause == 0;
+                            let mut saved_commands = Vec::new();
+                            let mut saved_links = Vec::new();
+                            let canvas_base = self.canvas_image_commands.len();
+                            let border_splice_base = self.border_splices.len();
+                            if buffer_inline {
+                                std::mem::swap(
+                                    &mut self.list.commands,
+                                    &mut saved_commands,
+                                );
+                                std::mem::swap(&mut self.link_regions, &mut saved_links);
+                            }
                             let height = inline::layout_inline_nodes_with_link(
                                 self,
                                 &inline_nodes,
@@ -3331,6 +3566,21 @@ let border = style.effective_border_width();
                                 paint,
                                 inherited_link_href.clone(),
                             )?;
+                            if buffer_inline {
+                                deferred_inlines.push(DeferredFloatPaint {
+                                    commands: std::mem::take(&mut self.list.commands),
+                                    links: std::mem::take(&mut self.link_regions),
+                                    border_splice_base,
+                                    border_splice_end: self.border_splices.len(),
+                                    canvas_base,
+                                    canvas_end: self.canvas_image_commands.len(),
+                                });
+                                std::mem::swap(
+                                    &mut self.list.commands,
+                                    &mut saved_commands,
+                                );
+                                std::mem::swap(&mut self.link_regions, &mut saved_links);
+                            }
                             cursor_y = cursor_y.saturating_add(height);
                             inline_nodes.clear();
                             // A line box blocks margin collapsing.
@@ -3567,6 +3817,15 @@ let border = style.effective_border_width();
                         {
             let (flow_box, new_y) = floats::flow_area_at_y(&floats, content_box, cursor_y);
             cursor_y = new_y;
+            let buffer_inline = self.inline_layer_pause == 0;
+            let mut saved_commands = Vec::new();
+            let mut saved_links = Vec::new();
+            let canvas_base = self.canvas_image_commands.len();
+            let border_splice_base = self.border_splices.len();
+            if buffer_inline {
+                std::mem::swap(&mut self.list.commands, &mut saved_commands);
+                std::mem::swap(&mut self.link_regions, &mut saved_links);
+            }
             let height = inline::layout_inline_nodes_with_link(
                 self,
                 &inline_nodes,
@@ -3577,6 +3836,18 @@ let border = style.effective_border_width();
                 paint,
                 inherited_link_href,
             )?;
+            if buffer_inline {
+                deferred_inlines.push(DeferredFloatPaint {
+                    commands: std::mem::take(&mut self.list.commands),
+                    links: std::mem::take(&mut self.link_regions),
+                    border_splice_base,
+                    border_splice_end: self.border_splices.len(),
+                    canvas_base,
+                    canvas_end: self.canvas_image_commands.len(),
+                });
+                std::mem::swap(&mut self.list.commands, &mut saved_commands);
+                std::mem::swap(&mut self.link_regions, &mut saved_links);
+            }
             cursor_y = cursor_y.saturating_add(height);
             // A line box blocks margin collapsing: nothing escapes past it.
             pending_bottom = 0;
@@ -3596,8 +3867,44 @@ let border = style.effective_border_width();
                 *s += replay_offset;
                 *e += replay_offset;
             }
+            for c in self.canvas_image_commands
+                [deferred.canvas_base..deferred.canvas_end]
+                .iter_mut()
+            {
+                *c += replay_offset;
+            }
             self.list.commands.extend(deferred.commands);
             self.link_regions.extend(deferred.links);
+        }
+        // The inline runs replay after the floats: appendix E paints the
+        // block backgrounds (step 3), then the floats (step 4), then the
+        // inline content (step 5). A non-boundary container hands its runs
+        // (plus the runs its children handed up) to the parent instead —
+        // the inline layer spans the whole stacking context.
+        let mut handed_up = std::mem::take(&mut self.inline_layer_buffers);
+        handed_up.extend(deferred_inlines);
+        if boundary || self.inline_layer_pause > 0 {
+            for deferred in handed_up {
+                let replay_offset = self.list.commands.len();
+                for (p, s, e) in self.border_splices
+                    [deferred.border_splice_base..deferred.border_splice_end]
+                    .iter_mut()
+                {
+                    *p += replay_offset;
+                    *s += replay_offset;
+                    *e += replay_offset;
+                }
+                for c in self.canvas_image_commands
+                    [deferred.canvas_base..deferred.canvas_end]
+                    .iter_mut()
+                {
+                    *c += replay_offset;
+                }
+                self.list.commands.extend(deferred.commands);
+                self.link_regions.extend(deferred.links);
+            }
+        } else {
+            self.inline_layer_buffers = handed_up;
         }
 
         // css2.1 section 10.6.3: an auto-height block container with
@@ -3685,13 +3992,27 @@ let border = style.effective_border_width();
             // its columns — the ul's red background must end at the last
             // cell instead of filling the line.
             if style.width_px.is_none() {
-                return Ok(table::measure_auto_table_border_width(
+                let w = table::measure_auto_table_border_width(
                     self,
                     element,
                     style,
                     ancestors,
                     available_width,
-                )?);
+                )?;
+                if w > 0 {
+                    return Ok(w);
+                }
+                // css-tables section 3: a CSS display:table without row/cell
+                // structure generates an anonymous cell — the shrink-to-fit
+                // falls back to the content's max width.
+                return Ok(crate::layout::flex::measure_element_max_content_width(
+                    self,
+                    element,
+                    style,
+                    ancestors,
+                    available_width,
+                )?
+                .max(0));
             }
         }
 
@@ -3888,6 +4209,9 @@ let border = style.effective_border_width();
     fn paint_border(&mut self, border_box: Rect, style: &ComputedStyle) {
         let border = style.effective_border_width();
         let color = style.border_color;
+
+
+
         // css-backgrounds-3 section 3.1: the per-side colours fall back to
         // the shared border_color when a side is None.
         let side_color =
@@ -3931,6 +4255,9 @@ let border = style.effective_border_width();
             // css-backgrounds-3 section 3.2: the per-side styles — a side
             // paints solid only when its style is solid (the none/hidden
             // sides already have zero width via effective_border_width).
+            // groove/ridge/inset/outset are the 3D variants: the engine has
+            // no bevel primitive, so they paint solid (visible beats
+            // invisible; the 3D shading is the follow-up).
             let side_styles = [
                 style.border_side_styles[0].unwrap_or(style.border_style),
                 style.border_side_styles[1].unwrap_or(style.border_style),
@@ -3938,10 +4265,177 @@ let border = style.effective_border_width();
                 style.border_side_styles[3].unwrap_or(style.border_style),
             ];
             let widths = [border.top, border.right, border.bottom, border.left];
+            let any_double = side_styles
+                .iter()
+                .zip(widths.iter())
+                .any(|(st, w)| *w > 0 && *st == crate::style::BorderStyle::Double);
+            if any_double {
+                // §3.2: the double style — two solid lines with the gap
+                // between them; each line is a third of the border width.
+                let third = |w: i32| (w / 3).max(1);
+                let thirds = crate::geom::Edges {
+                    top: third(border.top),
+                    right: third(border.right),
+                    bottom: third(border.bottom),
+                    left: third(border.left),
+                };
+                let radius = Self::effective_border_radius_px(
+                    style,
+                    border_box.width,
+                    border_box.height,
+                );
+                // The outer line: a solid frame with the third widths.
+                if radius > 0
+                    && thirds.top == thirds.right
+                    && thirds.top == thirds.bottom
+                    && thirds.top == thirds.left
+                {
+                    self.list
+                        .commands
+                        .push(DisplayCommand::RoundedRectBorder(DrawRoundedRectBorder {
+                            x_px: border_box.x,
+                            y_px: border_box.y,
+                            width_px: border_box.width,
+                            height_px: border_box.height,
+                            radius_px: radius,
+                            border_width_px: thirds.top,
+                            color,
+                        }));
+                } else {
+                    if border.top > 0 {
+                        self.list.commands.push(DisplayCommand::Rect(DrawRect {
+                            x_px: border_box.x,
+                            y_px: border_box.y,
+                            width_px: border_box.width,
+                            height_px: thirds.top,
+                            color,
+                        }));
+                    }
+                    if border.bottom > 0 {
+                        self.list.commands.push(DisplayCommand::Rect(DrawRect {
+                            x_px: border_box.x,
+                            y_px: border_box.bottom().saturating_sub(thirds.bottom),
+                            width_px: border_box.width,
+                            height_px: thirds.bottom,
+                            color,
+                        }));
+                    }
+                    let mid_h = border_box
+                        .height
+                        .saturating_sub(thirds.top.saturating_add(thirds.bottom))
+                        .max(0);
+                    if mid_h > 0 {
+                        if border.left > 0 {
+                            self.list.commands.push(DisplayCommand::Rect(DrawRect {
+                                x_px: border_box.x,
+                                y_px: border_box.y.saturating_add(thirds.top),
+                                width_px: thirds.left,
+                                height_px: mid_h,
+                                color,
+                            }));
+                        }
+                        if border.right > 0 {
+                            self.list.commands.push(DisplayCommand::Rect(DrawRect {
+                                x_px: border_box.right().saturating_sub(thirds.right),
+                                y_px: border_box.y.saturating_add(thirds.top),
+                                width_px: thirds.right,
+                                height_px: mid_h,
+                                color,
+                            }));
+                        }
+                    }
+                }
+                // The inner line: the same thirds inset by two thirds.
+                let inner = crate::geom::Rect {
+                    x: border_box.x.saturating_add(2 * thirds.left),
+                    y: border_box.y.saturating_add(2 * thirds.top),
+                    width: border_box
+                        .width
+                        .saturating_sub(2 * thirds.left.saturating_add(thirds.right))
+                        .max(0),
+                    height: border_box
+                        .height
+                        .saturating_sub(2 * thirds.top.saturating_add(thirds.bottom))
+                        .max(0),
+                };
+                if inner.width > 0 && inner.height > 0 {
+                    if radius > 0
+                        && thirds.top == thirds.right
+                        && thirds.top == thirds.bottom
+                        && thirds.top == thirds.left
+                    {
+                        self.list
+                            .commands
+                            .push(DisplayCommand::RoundedRectBorder(DrawRoundedRectBorder {
+                                x_px: inner.x,
+                                y_px: inner.y,
+                                width_px: inner.width,
+                                height_px: inner.height,
+                                radius_px: (radius - 2 * thirds.top).max(0),
+                                border_width_px: thirds.top,
+                                color,
+                            }));
+                    } else {
+                        if border.top > 0 {
+                            self.list.commands.push(DisplayCommand::Rect(DrawRect {
+                                x_px: inner.x,
+                                y_px: inner.y,
+                                width_px: inner.width,
+                                height_px: thirds.top,
+                                color,
+                            }));
+                        }
+                        if border.bottom > 0 && inner.height > thirds.top {
+                            self.list.commands.push(DisplayCommand::Rect(DrawRect {
+                                x_px: inner.x,
+                                y_px: inner.bottom().saturating_sub(thirds.bottom),
+                                width_px: inner.width,
+                                height_px: thirds.bottom,
+                                color,
+                            }));
+                        }
+                        let imid = inner
+                            .height
+                            .saturating_sub(thirds.top.saturating_add(thirds.bottom))
+                            .max(0);
+                        if imid > 0 {
+                            if border.left > 0 {
+                                self.list.commands.push(DisplayCommand::Rect(DrawRect {
+                                    x_px: inner.x,
+                                    y_px: inner.y.saturating_add(thirds.top),
+                                    width_px: thirds.left,
+                                    height_px: imid,
+                                    color,
+                                }));
+                            }
+                            if border.right > 0 {
+                                self.list.commands.push(DisplayCommand::Rect(DrawRect {
+                                    x_px: inner.right().saturating_sub(thirds.right),
+                                    y_px: inner.y.saturating_add(thirds.top),
+                                    width_px: thirds.right,
+                                    height_px: imid,
+                                    color,
+                                }));
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             let all_solid_or_zero = side_styles
                 .iter()
                 .zip(widths.iter())
-                .all(|(st, w)| *w <= 0 || *st == crate::style::BorderStyle::Solid);
+                .all(|(st, w)| {
+                    *w <= 0
+                        || matches!(
+                            st,
+                            crate::style::BorderStyle::Solid
+                                | crate::style::BorderStyle::Groove
+                                | crate::style::BorderStyle::Ridge
+                                | crate::style::BorderStyle::Inset
+                                | crate::style::BorderStyle::Outset
+                        )
+                });
             if !all_solid_or_zero {
                 return;
             }
@@ -3974,6 +4468,9 @@ let border = style.effective_border_width();
                 side_color(2),
                 side_color(3),
             ];
+
+
+
             let mut data = vec![0u8; rw * rh * 4];
             for py in 0..rh {
                 for px in 0..rw {
@@ -3986,11 +4483,15 @@ let border = style.effective_border_width();
                     // and paint nothing, erasing the neighbouring band
                     // near the corners (the acid2 teeth: the em's
                     // left/right borders are 0 — the yellow top band must
-                    // span the full width).
+                    // span the full width). The claim ALSO requires the
+                    // pixel to be INSIDE the side's band (d < bws): the
+                    // boundary pixels (d == bws) belong to no border and
+                    // stay transparent — the nose triangles' hollow centre
+                    // must show the box behind them (the red square).
                     let mut side = usize::MAX;
                     let mut dist = i32::MAX;
                     for (s, d) in [(0usize, dt), (1usize, dr), (2usize, db), (3usize, dl)] {
-                        if bws[s] > 0 && d < dist {
+                        if bws[s] > 0 && d < bws[s] && d < dist {
                             side = s;
                             dist = d;
                         }
@@ -4471,6 +4972,7 @@ let border = style.effective_border_width();
                         height_px,
                         repeat,
                         position: style.background_position,
+                        position_px: style.background_position_px,
                         size: style.background_size,
                         origin: Self::background_box_rect_tuple(
                             style.background_origin,
@@ -4714,9 +5216,21 @@ let border = style.effective_border_width();
         // combinators match against it), so the chain's pointer
         // sequence is part of the key: a probe with a short chain
         // must not poison the full-chain compute (and vice versa).
+        // The ancestors' :hover marker state joins the hash too: an
+        // inherit-chain style (`.nose div:hover :before {
+        // border-bottom-color: inherit }`) resolves against the
+        // PARENT's hover-dependent color, and a pointer-only hash kept
+        // serving the pre-hover style for the pseudo element.
         let mut chain_hash: u64 = 0x9e3779b97f4a7c15;
         for a in ancestors {
             chain_hash ^= *a as *const Element as usize as u64;
+            if a.attributes
+                .get("data-oab-hover")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+            {
+                chain_hash ^= 0x686f76657231; // "hover1"
+            }
             chain_hash = chain_hash.wrapping_mul(0x100000001b3);
         }
         let key = match el
@@ -4950,7 +5464,34 @@ let border = style.effective_border_width();
         for bi in std::mem::take(&mut self.bg_group_patch_indices) {
             match self.list.commands.get_mut(bi) {
                 Some(DisplayCommand::Rect(r)) => r.height_px = height_px,
-                Some(DisplayCommand::BackgroundImage(r)) => r.height_px = height_px,
+                Some(DisplayCommand::BackgroundImage(r)) => {
+                    r.height_px = height_px;
+                    // css-backgrounds-3 sections 2.7/2.8: the painting and
+                    // positioning areas re-derive with the FINAL box height
+                    // (the layout-time clip/origin carried a 0 height, which
+                    // clipped every tile away). The colour+image group lands
+                    // here through the colour command's index, so the image's
+                    // areas must re-derive in this loop too — the index-keyed
+                    // arm below only sees the colour command then.
+                    let box_rect = crate::geom::Rect {
+                        x: r.x_px,
+                        y: r.y_px,
+                        width: r.width_px,
+                        height: r.height_px,
+                    };
+                    r.clip = Self::background_box_rect_tuple(
+                        style.background_clip,
+                        box_rect,
+                        height_px,
+                        style,
+                    );
+                    r.origin = Self::background_box_rect_tuple(
+                        style.background_origin,
+                        box_rect,
+                        height_px,
+                        style,
+                    );
+                }
                 _ => {}
             }
         }
@@ -5050,13 +5591,13 @@ let border = style.effective_border_width();
                     height: rect.height_px,
                 };
                 rect.clip = Self::background_box_rect_tuple(
-                    crate::style::BackgroundBox::BorderBox,
+                    style.background_clip,
                     box_rect,
                     rect.height_px,
                     style,
                 );
                 rect.origin = Self::background_box_rect_tuple(
-                    crate::style::BackgroundBox::PaddingBox,
+                    style.background_origin,
                     box_rect,
                     rect.height_px,
                     style,

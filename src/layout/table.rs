@@ -290,6 +290,7 @@ pub(super) fn layout_table<'doc>(
                 cell_paint,
                 None,
                 false,
+                true,
             )
             .map(|(h, _)| h)?;
             ancestors.pop();

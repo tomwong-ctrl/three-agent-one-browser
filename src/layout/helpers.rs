@@ -123,7 +123,8 @@ pub(super) fn is_flow_block(style: &ComputedStyle, element: &Element) -> bool {
         Display::Contents => false,
         // css-display-3: list-item lays out as a block (the marker
     // generation is the follow-up).
-    Display::Block | Display::ListItem | Display::Flex | Display::Table | Display::Grid => true,
+    Display::Block | Display::ListItem | Display::Flex | Display::InlineFlex | Display::Table
+    | Display::Grid => true,
         Display::TableRow | Display::TableCell => true,
         Display::Inline | Display::InlineBlock => {
             if element.name != "span" {

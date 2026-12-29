@@ -122,6 +122,7 @@ impl StyleComputer {
             size => size,
         };
         let mut builder = StyleBuilder::new(style, parent.float, viewport, root_font_size_px);
+        builder.set_parent_border_colors(parent);
 
         // The hint pass needs the parent's tag for the rules that depend on
         // it (e.g. `rp` inside `ruby` represents nothing).
@@ -380,25 +381,28 @@ impl StyleComputer {
         }
 
         // Synthetic pseudo-element nodes carry no ids/classes/tags of their
-        // own: the rules that style them are indexed under the ORIGIN
-        // element's identifiers (the pseudo node's parent).
+        // own: the rules that style them are indexed under the identifiers
+        // of the ORIGIN element and its ANCESTORS (the rule's compound
+        // chain may reference any of them — the acid2's
+        // `.nose div:hover :before` is indexed under the "nose" class,
+        // three compounds up the chain).
         if element.attributes.get("__pseudo").is_some() {
-            if let Some(parent) = ancestors.last() {
-                if let Some(id) = parent.attributes.id.as_deref() {
+            for origin_like in ancestors.iter().rev() {
+                if let Some(id) = origin_like.attributes.id.as_deref() {
                     if let Some(rule_ids) = self.index.by_id.get(id) {
                         for &rule_id in rule_ids {
                             consider(rule_id);
                         }
                     }
                 }
-                for class in &parent.attributes.classes {
+                for class in &origin_like.attributes.classes {
                     if let Some(rule_ids) = self.index.by_class.get(class) {
                         for &rule_id in rule_ids {
                             consider(rule_id);
                         }
                     }
                 }
-                if let Some(rule_ids) = self.index.by_tag.get(parent.name.as_str()) {
+                if let Some(rule_ids) = self.index.by_tag.get(origin_like.name.as_str()) {
                     for &rule_id in rule_ids {
                         consider(rule_id);
                     }
@@ -406,7 +410,20 @@ impl StyleComputer {
             }
         }
 
-        matched.sort_by_key(|rule| (rule.layer_rank, rule.order));
+        // css-cascade-4 section 6.4: same-origin normal declarations
+        // compete by SPECIFICITY first, then by document order — the
+        // engine previously sorted by (layer, order) only, so a later
+        // stylesheet rule with a LOWER specificity overwrote a
+        // higher-specificity one (the acid2's `.nose div:hover :before`
+        // was clobbered by the later base rule).
+        matched.sort_by(|a, b| {
+            a.layer_rank
+                .cmp(&b.layer_rank)
+                .then(a.specificity.ids.cmp(&b.specificity.ids))
+                .then(a.specificity.classes.cmp(&b.specificity.classes))
+                .then(a.specificity.tags.cmp(&b.specificity.tags))
+                .then(a.order.cmp(&b.order))
+        });
         matched
     }
 
@@ -455,7 +472,7 @@ impl StyleComputer {
         // Two phases: the immutable match walk collects the pseudo insertions
 // (path-qualified); the mutable apply walk inserts them (the deepest
 // first so earlier insertions never shift pending paths).
-let mut found: Vec<(Vec<usize>, PseudoElement, String, String)> = Vec::new();
+let mut found: Vec<(Vec<usize>, PseudoElement, String, Option<String>)> = Vec::new();
 collect_pseudo_matches(&document.root, &pseudo_rules, &mut Vec::new(), &mut Vec::new(), &mut found);
 apply_pseudo_matches(&mut document.root, &mut Vec::new(), &found);
     }
@@ -635,7 +652,7 @@ fn collect_pseudo_matches<'a>(
     rules: &[PseudoRule],
     ancestors: &mut Vec<&'a Element>,
     path: &mut Vec<usize>,
-    found: &mut Vec<(Vec<usize>, PseudoElement, String, String)>,
+    found: &mut Vec<(Vec<usize>, PseudoElement, String, Option<String>)>,
 ) {
     for rule in rules {
         // The pseudo-element rule targets the ORIGIN element's generated
@@ -649,10 +666,16 @@ fn collect_pseudo_matches<'a>(
         if !super::selectors::selector_matches(&sel, element, ancestors) {
             continue;
         }
-        let Some(content) = &rule.content else {
-            continue;
-        };
-        found.push((path.clone(), rule.pe, rule.style.clone(), content.clone()));
+        // Rules without a content declaration (the acid2's hover rule
+        // `.nose div:hover :before { border-bottom-color: inherit }`)
+        // still restyle the EXISTING synthetic box when their selector
+        // matches — only the INSERTION needs the content text.
+        found.push((
+            path.clone(),
+            rule.pe,
+            rule.style.clone(),
+            rule.content.clone(),
+        ));
     }
     ancestors.push(element);
     for (ci, child) in element.children.iter().enumerate() {
@@ -668,7 +691,7 @@ fn collect_pseudo_matches<'a>(
 fn apply_pseudo_matches(
     element: &mut Element,
     path: &mut Vec<usize>,
-    found: &[(Vec<usize>, PseudoElement, String, String)],
+    found: &[(Vec<usize>, PseudoElement, String, Option<String>)],
 ) {
     // The deepest paths first: the parent-level insertions never shift
     // an already-applied child path.
@@ -682,34 +705,78 @@ fn apply_pseudo_matches(
             }
         }
     }
-    for (p, pe, style, content) in found.iter().rev() {
+    // The found rules combine per marker at this path (the cascade: the
+    // later declarations win). The :hover-dependent rules match/unmatch as
+    // the hover chain changes, so the synthetic's style attribute is
+    // RE-CONSTRUCTED on every expansion pass (the acid2's nose hover:
+    // `.nose div:hover :before { border-bottom-color: inherit }` joins the
+    // base declarations only while the parent is hovered).
+    let mut combined: Vec<(&str, String)> = Vec::new();
+    for (p, pe, style, _content) in found.iter() {
         if p.len() != path.len() || p[..path.len()] != path[..] {
             continue;
         }
+
         let marker = match pe {
             PseudoElement::Before => "before",
             PseudoElement::After => "after",
         };
+        if let Some(entry) = combined.iter_mut().find(|(m, _)| *m == marker) {
+            entry.1.push(' ');
+            entry.1.push_str(style);
+        } else {
+            combined.push((marker, style.clone()));
+        }
+    }
+    // The synthetic pseudo-element's style comes from the CASCADE (the
+    // origin's `.x y:before` rules match the synthetic node through the
+    // pseudo-element matching path), never from an inline style
+    // attribute — an inline attribute would outrank the hover rule and
+    // freeze the base colors (the acid2's nose hover must turn blue).
+    for (marker, _style) in &combined {
         if element.children.iter().any(|ch| {
             matches!(ch, Node::Element(e) if e.name == "__pseudo"
-            && e.attributes.get("__pseudo") == Some(marker))
+                && e.attributes.get("__pseudo") == Some(marker.as_ref()))
         }) {
             continue;
         }
+        // The content lookup must skip the content-less entries: the
+        // acid2's hover rule (`.nose div:hover :before`, no content)
+        // matches the same origin BEFORE the base rule in the stylesheet
+        // order, and a first-match lookup would shadow the base rule's
+        // content:'' and skip the insertion entirely.
+        let content = found
+            .iter()
+            .find(|(p, pe, _, c)| {
+                p.len() == path.len()
+                    && p[..path.len()] == path[..]
+                    && match pe {
+                        PseudoElement::Before => *marker == "before",
+                        PseudoElement::After => *marker == "after",
+                    }
+                    && c.is_some()
+            })
+            .and_then(|(_, _, _, c)| c.clone());
+        // A pseudo rule without any content declaration generates no box.
+        let Some(content) = content else {
+            continue;
+        };
         let mut pseudo = Element {
             name: "__pseudo".to_owned(),
             attributes: Default::default(),
-            children: vec![Node::Text(content.clone())],
+            children: vec![Node::Text(content)],
         };
-        pseudo.attributes.insert("__pseudo".to_owned(), marker.to_owned());
-        pseudo.attributes.insert("style".to_owned(), style.clone());
+        pseudo
+            .attributes
+            .insert("__pseudo".to_owned(), marker.to_string());
         let node = Node::Element(pseudo);
         if std::env::var("OAB_TRACE").is_ok() {
             eprintln!("[pseudo] {}::{} inserted", element.name, marker);
         }
-        match pe {
-            PseudoElement::Before => element.children.insert(0, node),
-            PseudoElement::After => element.children.push(node),
+        if *marker == "before" {
+            element.children.insert(0, node);
+        } else {
+            element.children.push(node);
         }
     }
 }

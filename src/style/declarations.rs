@@ -1,4 +1,11 @@
-use super::background::split_top_level_commas;
+
+
+fn px_from_pct(pct: f32) -> i32 {
+    // css-text-3 section 7.1: the percentage resolves against the word
+    // separator's advance; the parse-time fallback assumes the 20px space
+    // (the used-value resolution corrects it at layout).
+    (pct / 100.0 * 20.0).round() as i32
+}use super::background::split_top_level_commas;
 use crate::geom::Edges;
 
 use super::parse::{
@@ -502,10 +509,13 @@ pub(super) fn apply_declaration(
                                 "inline" => Display::Inline,
                                 "inline-block" => Display::InlineBlock,
                                 "flex" => Display::Flex,
+                                // css-display-3 section 2: the inline-level
+                                // flex container (the layout handles it as
+                                // flex; the serialization keeps the value).
+                                "inline-flex" => Display::InlineFlex,
                                 // The engine's approximations: the
-                                // inline-flex behaves like the flex in the
-                                // single-axis flow; the list-item like the
-                                // block (the marker rides the li element).
+                                // list-item like the block (the marker
+                                // rides the li element).
                                 "inline-flex" => Display::Flex,
                                 "list-item" => Display::Block,
                                 _ => Display::Block,
@@ -545,8 +555,12 @@ pub(super) fn apply_declaration(
                 // flow-root/flow/list-item: a block box (the marker boxes of
                 // list-item are not generated; recorded in PROGRESS-fixes).
                 builder.apply_display(Display::Block, priority);
-            } else if value.eq_ignore_ascii_case("inline-flex")
-                || value.eq_ignore_ascii_case("inline-table")
+            } else if value.eq_ignore_ascii_case("inline-flex") {
+                // css-display-3 section 2: the inline-level flex container
+                // (the layout handles it as flex; the serialization keeps
+                // the value).
+                builder.apply_display(Display::InlineFlex, priority);
+            } else if value.eq_ignore_ascii_case("inline-table")
                 || value.eq_ignore_ascii_case("inline-grid")
             {
                 // The precomposed inline values: an inline box with the inner
@@ -563,8 +577,12 @@ pub(super) fn apply_declaration(
                 // flow-root/flow/list-item: a block box (the marker boxes of
                 // list-item are not generated; recorded in PROGRESS-fixes).
                 builder.apply_display(Display::Block, priority);
-            } else if value.eq_ignore_ascii_case("inline-flex")
-                || value.eq_ignore_ascii_case("inline-table")
+            } else if value.eq_ignore_ascii_case("inline-flex") {
+                // css-display-3 section 2: the inline-level flex container
+                // (the layout handles it as flex; the serialization keeps
+                // the value).
+                builder.apply_display(Display::InlineFlex, priority);
+            } else if value.eq_ignore_ascii_case("inline-table")
                 || value.eq_ignore_ascii_case("inline-grid")
             {
                 // The precomposed inline values: an inline box with the inner
@@ -891,7 +909,20 @@ pub(super) fn apply_declaration(
                     };
                     let mut x = None;
                     let mut y = None;
+                    let mut px_x = None;
+                    let mut px_y = None;
                     for token in &rest_tokens {
+                        if let Some(v) = token
+                            .strip_suffix("px")
+                            .and_then(|v| v.trim().parse::<f32>().ok())
+                        {
+                            if px_x.is_none() {
+                                px_x = Some(v);
+                            } else if px_y.is_none() {
+                                px_y = Some(v);
+                            }
+                            continue;
+                        }
                         if let Some(p) = percent(token) {
                             if x.is_none() {
                                 x = Some(p);
@@ -899,6 +930,12 @@ pub(super) fn apply_declaration(
                                 y = Some(p);
                             }
                         }
+                    }
+                    if px_x.is_some() || px_y.is_some() {
+                        builder.apply_background_position_px(
+                            (px_x.unwrap_or(0.0), px_y.unwrap_or(0.0)),
+                            priority,
+                        );
                     }
                     if x.is_some() || y.is_some() {
                         builder.apply_background_position(
@@ -954,11 +991,49 @@ pub(super) fn apply_declaration(
                 // The size's keyword/percent parse (the small local form of
                 // the longhand arm's inline closure).
                 let lowered_size = size_part.trim().to_ascii_lowercase();
-                let size = match lowered_size.split_whitespace().collect::<Vec<&str>>().as_slice() {
-                    ["cover"] => Some(crate::style::BackgroundSize::Cover),
-                    ["contain"] => Some(crate::style::BackgroundSize::Contain),
-                    _ => None,
+                // css-backgrounds-3 §2.9: the <bg-size> after the slash —
+                // cover/contain, one/two lengths, and one/two percentages.
+                let parse_bg_size_dim = |dim: &str| -> Option<f32> {
+                    if let Some(pct) = dim.strip_suffix('%') {
+                        return pct.trim().parse::<f32>().ok().map(|v| v.max(0.0));
+                    }
+                    dim.strip_suffix("px")
+                        .and_then(|v| v.trim().parse::<f32>().ok())
                 };
+                // The size is the first 1-2 tokens; the layer's remaining
+                // components (repeat/colour) follow it.
+                let size = (|| {
+                    let toks: Vec<&str> =
+                        lowered_size.split_whitespace().collect();
+                    let w = *toks.first()?;
+                    if w == "cover" {
+                        return Some(crate::style::BackgroundSize::Cover);
+                    }
+                    if w == "contain" {
+                        return Some(crate::style::BackgroundSize::Contain);
+                    }
+                    let pw = parse_bg_size_dim(w)?;
+                    let h_tok = toks.get(1).copied();
+                    if h_tok == Some("auto") {
+                        return Some(crate::style::BackgroundSize::Explicit(
+                            pw.max(0.0),
+                            0.0,
+                        ));
+                    }
+                    let ph = match h_tok {
+                        Some(h) => parse_bg_size_dim(h)?,
+                        None => 0.0,
+                    };
+                    if w.ends_with('%') || h_tok.map(|h| h.ends_with('%')).unwrap_or(false)
+                    {
+                        Some(crate::style::BackgroundSize::Percent(pw, ph))
+                    } else {
+                        Some(crate::style::BackgroundSize::Explicit(
+                            pw.max(0.0),
+                            ph.max(0.0),
+                        ))
+                    }
+                })();
                 if let Some(size) = size {
                     builder.apply_background_size(size, priority);
                 }
@@ -1222,6 +1297,13 @@ pub(super) fn apply_declaration(
                 }
                 if let Some(color) = border.color {
                     builder.apply_border_color(color, priority);
+                } else {
+                    // css-backgrounds-3 §3.1: the shorthand's missing color
+                    // resets border-color to CURRENTCOLOR — the element's
+                    // FINAL color, resolved at finish() (the acid2's
+                    // `html { color: red }` trap: the intro's
+                    // `border: solid thin` must read its own black).
+                    builder.apply_border_color_currentcolor(priority);
                 }
             }
         }
@@ -1229,7 +1311,8 @@ pub(super) fn apply_declaration(
             // css-backgrounds-3 section 3.3: the border-width's em resolves
             // against the element's font — the builder's cascaded size (the
             // parse_css_box_edges's free parse would use the root default).
-            if let Some(edges) = parse_css_box_edges_length(builder, value) {
+            // The thin/medium/thick keywords are valid widths here.
+            if let Some(edges) = parse_border_box_edges_length(builder, value) {
                 let to_px = |len: crate::style::CssLength| -> i32 {
                     match len {
                         crate::style::CssLength::Px(v) => v,
@@ -1326,6 +1409,28 @@ pub(super) fn apply_declaration(
                     builder.apply_border_side_color(3, *left, priority);
                 }
                 _ => {}
+            }
+        }
+        "border-top-color" | "border-right-color" | "border-bottom-color"
+        | "border-left-color" => {
+            // css-backgrounds-3 §3.1: the per-side colour longhands.
+            // `inherit` takes the parent's computed colour (css-cascade-4
+            // §7.3) — the acid2's nose hover:
+            // `.nose div:hover :before { border-bottom-color: inherit }`
+            // reads the hovered parent's blue through the inherit chain.
+            let side = match name {
+                "border-right-color" => 1usize,
+                "border-bottom-color" => 2usize,
+                "border-left-color" => 3usize,
+                _ => 0usize,
+            };
+            let lower = value.trim().to_ascii_lowercase();
+            if lower == "inherit" {
+                let inherited = builder.inherited_border_side_color(side);
+
+                builder.apply_border_side_color(side, inherited, priority);
+            } else if let Some(color) = parse_css_color(value.trim()) {
+                builder.apply_border_side_color(side, color, priority);
             }
         }
         "border-top" => {
@@ -1443,12 +1548,13 @@ pub(super) fn apply_declaration(
     }
             // css-backgrounds-3 section 2.7: the comma-separated layers —
             // the FIRST layer's url paints (the later layers are the
-            // recorded follow-up).
-            let first_layer = trimmed.split(',').next().unwrap_or("").trim().to_string();
-            let parsed_url = parse_css_url(&first_layer);
-            if std::env::var_os("OAB_BG_DIAG").is_some() {
-                eprintln!("[bgdiag] parse_css_url -> {:?}", &parsed_url);
-            }
+            // recorded follow-up). The layer split must respect url(...)':
+            // a data: URL's payload carries commas (';base64,...'), which a
+            // naive split(',') would cut mid-URL (the closing paren would
+            // land in a later "layer" and the parse would drop the image).
+            let parsed_url = super::background::split_background_url_token(trimmed)
+                .map(|(_, url)| url)
+                .or_else(|| parse_css_url(trimmed));
             if let Some(url) = parsed_url {
                 builder.apply_background_image_url(Some(url), priority);
             } else if trimmed.eq_ignore_ascii_case("none") {
@@ -1482,22 +1588,37 @@ pub(super) fn apply_declaration(
                     }
                 }
             };
+            let px = |token: &str| -> Option<f32> {
+                token.strip_suffix("px").and_then(|v| v.trim().parse::<f32>().ok())
+            };
             let pos = (|| {
                 match tokens.as_slice() {
                     [one] => {
+                        if let Some(v) = px(one) {
+                            return Some(((v, 0.0), (50.0, 50.0)));
+                        }
                         let v = pct(one)?;
                         if matches!(one.as_str(), "left" | "right" | "center") || one.ends_with('%')
                         {
-                            Some((v, 50.0))
+                            Some(((0.0, 0.0), (v, 50.0)))
                         } else {
-                            Some((50.0, v))
+                            Some(((0.0, 0.0), (50.0, v)))
                         }
                     }
-                    [x, y] => Some((pct(x)?, pct(y)?)),
+                    [x, y] => {
+                        let (pxv, pv) = match (px(x), px(y)) {
+                            (Some(xv), Some(yv)) => ((xv, yv), (0.0, 0.0)),
+                            (Some(xv), None) => ((xv, 0.0), (0.0, pct(y)?)),
+                            (None, Some(yv)) => ((0.0, yv), (pct(x)?, 0.0)),
+                            (None, None) => ((0.0, 0.0), (pct(x)?, pct(y)?)),
+                        };
+                        Some((pxv, pv))
+                    }
                     _ => None,
                 }
             })();
-            if let Some(pos) = pos {
+            if let Some((px_pos, pos)) = pos {
+                builder.apply_background_position_px(px_pos, priority);
                 builder.apply_background_position(pos, priority);
             }
         }
@@ -2237,7 +2358,20 @@ if value.trim().eq_ignore_ascii_case("subgrid") {
                     }
                 }
             } else if let (Some(start_text), None) = (tokens.first(), tokens.get(1)) {
-                if let Ok(s) = start_text.trim().parse::<i32>() {
+                // css-grid-1 section 8.3: a lone "span N" start spans N
+                // tracks from the auto-placed position.
+                if let Some(span_text) = start_text.trim().strip_prefix("span ") {
+                    let span = span_text.trim().parse::<i32>().ok().filter(|v| *v > 0);
+                    if let Some(sp) = span {
+                        if name == "grid-column" {
+                            builder.apply_grid_column_start(1, priority);
+                            builder.apply_grid_column_span(sp, priority);
+                        } else {
+                            builder.apply_grid_row_start(1, priority);
+                            builder.apply_grid_row_span(sp, priority);
+                        }
+                    }
+                } else if let Ok(s) = start_text.trim().parse::<i32>() {
                     if name == "grid-column" {
                         builder.apply_grid_column_start(s.max(1), priority);
                     } else {
@@ -2901,10 +3035,20 @@ if value.trim().eq_ignore_ascii_case("subgrid") {
         }
         "line-break" => {
             // css-text-3 section 5.3: auto | loose | normal | strict |
-            // anywhere — the CJK breaking-class gate is the recorded
-            // follow-up (the engine's break points are the Unicode space/
-            // hyphen rules).
-            let _ = value.trim().to_ascii_lowercase();
+            // anywhere. `anywhere` allows a soft wrap between every
+            // typographic character unit (the CJK class gate is the
+            // follow-up; anywhere's per-char breaks are wired into the
+            // inline wrap decision).
+            let lb = match value.trim().to_ascii_lowercase().as_str() {
+                "loose" => Some(crate::style::LineBreakStyle::Loose),
+                "normal" => Some(crate::style::LineBreakStyle::Normal),
+                "strict" => Some(crate::style::LineBreakStyle::Strict),
+                "anywhere" => Some(crate::style::LineBreakStyle::Anywhere),
+                _ => Some(crate::style::LineBreakStyle::Auto),
+            };
+            if let Some(lb) = lb {
+                builder.apply_line_break(lb, priority);
+            }
         }
         "text-wrap" => {
             // css-text-4: wrap | nowrap | balance | pretty | stable. The
@@ -2951,9 +3095,13 @@ if value.trim().eq_ignore_ascii_case("subgrid") {
             // the resolve_vars() borrow.
             let value = value.trim().to_string();
             let pre = value == "pre" || value == "pre-wrap" || value == "pre-line";
-            let nowrap = pre || value == "nowrap";
+            // css-text-3 section 4.1.3: break-spaces preserves spaces like
+            // pre but still wraps like normal (nowrap = false).
+            let break_spaces = value == "break-spaces";
+            let nowrap = value == "nowrap" || value == "pre";
             builder.apply_white_space_nowrap(nowrap, priority);
-            builder.apply_white_space_pre(pre, priority);
+            builder.apply_white_space_pre(pre || break_spaces, priority);
+            builder.apply_white_space_break_spaces(break_spaces, priority);
         }
         "transition-property" => {
             // css-transitions-1 section 2.1: a comma list of animatable
@@ -3505,7 +3653,9 @@ if value.trim().eq_ignore_ascii_case("subgrid") {
             // overflow), cleared for visible.
             let v = value.trim().to_ascii_lowercase();
             let hidden = matches!(v.as_str(), "hidden" | "clip");
+            let scrollable = matches!(v.as_str(), "scroll" | "auto");
             builder.apply_overflow_hidden(hidden, priority);
+            builder.apply_overflow_scroll(scrollable, priority);
         }
         "overflow-x" | "overflow-y" => {
             // css-overflow-3: the per-axis override.
@@ -4010,6 +4160,12 @@ fn parse_border_shorthand(value: &str, base_font_size_px: i32) -> Option<ParsedB
                 width_px = Some(px.max(0));
                 continue;
             }
+            // css-backgrounds-3 §3.3: the width keywords (the acid2's
+            // `border: solid thin` intro frame).
+            if let Some(px) = border_width_keyword(token) {
+                width_px = Some(px.max(0));
+                continue;
+            }
         }
 
         if style.is_none() {
@@ -4208,6 +4364,64 @@ fn parse_object_position(value: &str) -> Option<(f32, f32)> {
 }
 
 
+
+/// The border-width keywords (css-backgrounds-3 §3.3): thin 1px,
+/// medium 3px, thick 5px.
+fn border_width_keyword(token: &str) -> Option<i32> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "thin" => Some(1),
+        "medium" => Some(3),
+        "thick" => Some(5),
+        _ => None,
+    }
+}
+
+fn css_edges_from_lengths(lengths: &[CssLength]) -> Option<CssEdges> {
+    match lengths {
+        [] => None,
+        [all] => Some(CssEdges {
+            top: *all,
+            right: *all,
+            bottom: *all,
+            left: *all,
+        }),
+        [vertical, horizontal] => Some(CssEdges {
+            top: *vertical,
+            right: *horizontal,
+            bottom: *vertical,
+            left: *horizontal,
+        }),
+        [top, horizontal, bottom] => Some(CssEdges {
+            top: *top,
+            right: *horizontal,
+            bottom: *bottom,
+            left: *horizontal,
+        }),
+        [top, right, bottom, left] => Some(CssEdges {
+            top: *top,
+            right: *right,
+            bottom: *bottom,
+            left: *left,
+        }),
+        _ => None,
+    }
+}
+
+/// The border-width longhand: lengths AND the thin/medium/thick keywords
+/// (the padding/margin parser rejects the keywords — they are only valid
+/// border widths).
+fn parse_border_box_edges_length(builder: &StyleBuilder, value: &str) -> Option<CssEdges> {
+    let lengths: Vec<CssLength> = value
+        .split_whitespace()
+        .filter_map(|part| {
+            if let Some(px) = border_width_keyword(part) {
+                return Some(CssLength::Px(px));
+            }
+            builder.parse_css_length(part)
+        })
+        .collect();
+    css_edges_from_lengths(&lengths)
+}
 
 fn parse_css_box_edges_length(builder: &StyleBuilder, value: &str) -> Option<CssEdges> {
     let lengths: Vec<CssLength> = value

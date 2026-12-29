@@ -188,6 +188,7 @@ fn layout_flex_row_single_line<'doc>(
             content_box.width,
             paint,
             content_box.height,
+        false,
         )?;
     }
 
@@ -430,6 +431,7 @@ fn layout_flex_row_line<'doc>(
             line_box.width,
             paint,
             line_box.height,
+        false,
         )?;
     }
 
@@ -573,6 +575,7 @@ fn layout_flex_column_container<'doc>(
             content_box.width,
             paint,
             content_box.height,
+        false,
         )?;
     }
 
@@ -784,7 +787,7 @@ fn measure_item_main_size_row<'doc>(
             basis
         }
     } else if let Some(width) = item.style.width_px {
-        width.resolve_px(max_width)
+        item.style.resolve_with_font(width, max_width)
     } else {
         match item.node {
             FlexNode::Text(node) => inline::measure_inline_nodes(
@@ -801,7 +804,8 @@ fn measure_item_main_size_row<'doc>(
 
     let mut border_width = border_width.max(0);
     if let Some(min) = item.style.min_width_px {
-        border_width = border_width.max(min.resolve_px(max_width).max(0));
+        border_width =
+            border_width.max(item.style.resolve_with_font(min, max_width).max(0));
     }
     if let Some(max) = item.style.max_width_px {
         border_width = border_width.min(item.style.resolve_with_font(max, max_width).max(0));
@@ -821,7 +825,7 @@ pub(super) fn measure_element_min_content_width<'doc>(
     let max_width = max_width.max(0);
     if let Some(width) = style.width_px {
         // An explicit width fixes the contribution.
-        return Ok(width.resolve_px(max_width).max(0).min(max_width));
+        return Ok(style.resolve_with_font(width, max_width).max(0).min(max_width));
     }
 
     if super::inline::is_replaced_element(element) {
@@ -863,7 +867,7 @@ pub(super) fn measure_element_min_content_width<'doc>(
     }
     ancestors.pop();
 
-    let padding = style.padding.resolve_px(max_width);
+    let padding = style.resolve_edges_with_font(&style.padding, max_width);
     width_px = width_px
         .saturating_add(style.border_width.left)
         .saturating_add(style.border_width.right)
@@ -909,7 +913,19 @@ pub(super) fn measure_element_max_content_width<'doc>(
 ) -> Result<i32, String> {
     let max_width = max_width.max(0);
     if let Some(width) = style.width_px {
-        return Ok(width.resolve_px(max_width).max(0).min(max_width));
+        // css-sizing-3: the max-content CONTRIBUTION of a box with a
+        // specified width is its OUTER (border box) size — the content
+        // width plus the box's own padding and border (the acid2's
+        // #eyes-c: 10em content + 2em borders = 144, not 120).
+        let content = style.resolve_with_font(width, max_width).max(0);
+        let padding = style.resolve_edges_with_font(&style.padding, content);
+        let border = style.effective_border_width();
+        let outer = content
+            .saturating_add(padding.left)
+            .saturating_add(padding.right)
+            .saturating_add(border.left)
+            .saturating_add(border.right);
+        return Ok(outer.max(0).min(max_width.max(0)));
     }
 
     if style.display == Display::Flex {
@@ -949,7 +965,7 @@ pub(super) fn measure_element_max_content_width<'doc>(
     }
     ancestors.pop();
 
-    let padding = style.padding.resolve_px(max_width);
+    let padding = style.resolve_edges_with_font(&style.padding, max_width);
     width_px = width_px
         .saturating_add(style.border_width.left)
         .saturating_add(style.border_width.right)
@@ -1000,7 +1016,20 @@ fn measure_block_children_max_content_width<'doc>(
                         run.clear();
                     }
                     let value = if let Some(explicit) = style.width_px {
-                        explicit.resolve_px(max_width).max(0).min(max_width.max(0))
+                        // css-sizing-3: the contribution is the outer
+                        // (border box) size — the child's own padding and
+                        // border join the specified width.
+                        let content = style.resolve_with_font(explicit, max_width).max(0);
+                        let padding =
+                            style.resolve_edges_with_font(&style.padding, content);
+                        let border = style.effective_border_width();
+                        content
+                            .saturating_add(padding.left)
+                            .saturating_add(padding.right)
+                            .saturating_add(border.left)
+                            .saturating_add(border.right)
+                            .max(0)
+                            .min(max_width.max(0))
                     } else {
                         measure_element_max_content_width(engine, el, &style, ancestors, max_width)?
                     };
@@ -1062,13 +1091,14 @@ fn measure_flex_container_max_content_width<'doc>(
                 let mut width = if let Some(basis) = child_style.flex_basis_px {
                     basis.max(0)
                 } else if let Some(width) = child_style.width_px {
-                    width.resolve_px(max_width).max(0)
+                    child_style.resolve_with_font(width, max_width).max(0)
                 } else {
                     measure_element_max_content_width(engine, el, &child_style, ancestors, max_width)?
                 };
 
                 if let Some(min) = child_style.min_width_px {
-                    width = width.max(min.resolve_px(max_width).max(0));
+                    width =
+                        width.max(child_style.resolve_with_font(min, max_width).max(0));
                 }
                 if let Some(max) = child_style.max_width_px {
                     width = width.min(child_style.resolve_with_font(max, max_width).max(0));
@@ -1102,7 +1132,7 @@ fn measure_flex_container_max_content_width<'doc>(
     }
     ancestors.pop();
 
-    let padding = style.padding.resolve_px(max_width);
+    let padding = style.resolve_edges_with_font(&style.padding, max_width);
     let total = primary
         .saturating_add(style.border_width.left)
         .saturating_add(style.border_width.right)
@@ -1323,6 +1353,12 @@ pub(super) fn layout_grid<'doc>(
             grow_to(row, column, &mut column_count, &mut row_count);
         }
     }
+    // The column spans: the item's span reserves span cells (css-grid-1
+    // section 8.3: grid-column: span N).
+    let column_spans: Vec<i32> = items
+        .iter()
+        .map(|item| item.style.grid_column_span.unwrap_or(1).max(1))
+        .collect();
     // Pass B: the column explicit, the row auto — the first free row in that
     // column.
         for (idx, item) in items.iter().enumerate() {
@@ -1342,7 +1378,16 @@ pub(super) fn layout_grid<'doc>(
                 }
             }
             cells[idx] = (row, column);
-            grow_to(row, column, &mut column_count, &mut row_count);
+            let span = column_spans[idx];
+            for c in column..column + span as usize {
+                grow_to(row, c, &mut column_count, &mut row_count);
+                // Reserve the span's extra cells.
+                for rr in 0..row_count {
+                    if cells.iter().any(|&(r, cc)| r == rr && cc == c) {
+                        continue;
+                    }
+                }
+            }
         }
     }
     // Pass C: the row explicit, the column auto — the first free column in
@@ -1532,6 +1577,16 @@ pub(super) fn layout_grid<'doc>(
         };
         row_heights[row] = row_heights[row].max(height);
     }
+    // css-grid-1 section 7.2.3.1: the template's Px rows are the FIXED
+    // track heights (the content's measured height does not shrink them,
+    // but a taller item grows the track).
+    if let Some(rows) = &template_rows {
+        for (row, track) in rows.iter().enumerate().take(row_count) {
+            if let crate::style::GridTrack::Px(px) = track {
+                row_heights[row] = row_heights[row].max(*px as i32);
+            }
+        }
+    }
     // The fr rows split the leftover height when the container has a
     // definite height.
     if let Some(rows) = &template_rows {
@@ -1570,6 +1625,19 @@ pub(super) fn layout_grid<'doc>(
             // within its cell along the inline axis (the cell width is
             // column_widths[column]).
             let cell_width = column_widths[column];
+            let item_span = column_spans[item_idx].max(1) as usize;
+            // The span's total cell width: the columns + the gaps between.
+            let span_cell_width: i32 = (column..column + item_span)
+                .enumerate()
+                .map(|(k, c)| {
+                    column_widths
+                        .get(c)
+                        .copied()
+                        .unwrap_or(cell_width)
+                        + if k + 1 < item_span { gap } else { 0 }
+                })
+                .sum();
+            let cell_width = span_cell_width;
             let item_width = grid_item_width(engine, item, ancestors, cell_width);
             let justify_shift = match item.style.flex_justify_self {
                 Some(crate::style::FlexJustifyContent::Center) => {
@@ -1603,6 +1671,7 @@ pub(super) fn layout_grid<'doc>(
                 content_box.width,
                 paint,
                 content_box.height,
+                true,
             )?;
             x = x
                 .saturating_add(column_widths[column])
@@ -1627,7 +1696,7 @@ fn grid_item_width<'doc>(
     max_width: i32,
 ) -> i32 {
     if let Some(width) = item.style.width_px {
-        return width.resolve_px(max_width).max(0);
+        return item.style.resolve_with_font(width, max_width).max(0);
     }
     match item.node {
         FlexNode::Text(node) => measure_node_min_content_width(
@@ -1721,8 +1790,8 @@ fn distribute_flex_shrink_row<'doc>(
                     let specified = item
                         .style
                         .width_px
-                        .unwrap()
-                        .resolve_px(max_width)
+                        .map(|w| item.style.resolve_with_font(w, max_width))
+                        .unwrap_or(0)
                         .max(0);
                     specified.min(content)
                 } else {
@@ -1912,6 +1981,7 @@ fn measure_item_border_height_opt<'doc>(
                 padding_reference_width_px,
                 false,
                 containing_height,
+            false,
             )?;
             Ok(border_height.max(0))
         }
@@ -1920,8 +1990,9 @@ fn measure_item_border_height_opt<'doc>(
 
 fn resolve_column_item_width(container_width: i32, item: &FlexItem<'_>) -> i32 {
     if let Some(width) = item.style.width_px {
-        return width
-            .resolve_px(container_width)
+        return item
+            .style
+            .resolve_with_font(width, container_width)
             .max(0)
             .min(container_width.max(0));
     }
@@ -1937,6 +2008,7 @@ fn layout_item_box<'doc>(
     padding_reference_width_px: i32,
     paint: bool,
     percent_height_basis_px: i32,
+    in_grid_stretch: bool,
 ) -> Result<i32, String> {
     if border_box.width <= 0 {
         return Ok(0);
@@ -2103,7 +2175,7 @@ let content_height = match item.node {
                             anchor_href(el),
                         )?
                     } else {
-                        engine.layout_flow_children(&el.children, &item.style, ancestors, content_box, paint, None, false).map(|(h, _)| h)?
+                        engine.layout_flow_children(&el.children, &item.style, ancestors, content_box, paint, None, false, true).map(|(h, _)| h)?
                     }
                 }
             };
@@ -2125,6 +2197,12 @@ let content_height = match item.node {
         .max(0);
     if let Some(height) = item.style.height_px {
         border_height = border_height.max(height.max(0));
+    } else if in_grid_stretch {
+        // css-align-3 §3: the grid item's stretch (the align-items
+        // default) — the item's border box fills the row height when the
+        // item has no explicit height (the content box grows; the
+        // children's percentage heights resolve against it).
+        border_height = border_height.max(border_box.height);
     }
     // A percent-height flex item resolves against the containing block
     // height passed in via percent_height_basis_px (the .hills: height 28%

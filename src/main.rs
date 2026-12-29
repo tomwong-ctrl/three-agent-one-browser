@@ -69,16 +69,23 @@ fn run_main() {
     // (the click focuses; the per-char key_down fires the value pipeline).
     if args.test_click_xy.is_some() || args.test_type_text.is_some() {
         // A first tick builds the layout (the click hit-testing needs rects).
-        let vp = cli_viewport(&args).unwrap_or(one_agent_one_browser::render::Viewport {
-            width_px: 1280,
-            height_px: 960,
-        });
+        // The viewport must MATCH the app's actual viewport: the hover
+        // hit-test compares cached.viewport == viewport, and a mismatched
+        // default silently disabled :hover in the click-hook path.
+        let vp = cli_viewport(&args).unwrap_or_else(|| app.current_viewport());
         let _ = app.tick();
         let _ = app.tick();
         if let Some((x, y)) = args.test_click_xy {
             let _ = app.mouse_move(x, y, vp);
             let _ = app.mouse_down(x, y, vp);
             let _ = app.mouse_up(x, y, vp);
+            // Warp the OS cursor: the window loop's mouse messages then
+            // carry the hooked position, keeping :hover alive across the
+            // run (the platform's real mouse messages would otherwise
+            // reset the pointer to wherever the cursor physically is).
+            if args.screenshot_path.is_some() {
+                platform::set_cursor_pos(x, y);
+            }
         }
         if let Some(text) = &args.test_type_text {
             for ch in text.chars() {

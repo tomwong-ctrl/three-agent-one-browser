@@ -180,6 +180,17 @@ unsafe extern "system" {
     ) -> BOOL;
 }
 
+/// Warps the OS cursor to a SCREEN position (the test hooks' pointer
+/// simulation; the pointer-lock recentering uses the same extern).
+pub fn set_cursor_pos(x: i32, y: i32) {
+    // SAFETY: SetCursorPos with valid screen coordinates; a failure is
+    // non-fatal (the cursor stays where it is).
+    unsafe {
+        SetCursorPos(x, y);
+    }
+}
+
+
 const SWP_NOZORDER: UINT = 0x0004;
 const SWP_NOACTIVATE: UINT = 0x0010;
 

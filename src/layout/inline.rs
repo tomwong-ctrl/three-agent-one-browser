@@ -422,6 +422,7 @@ fn collect_tokens<'doc>(
                 cursor,
                 out,
                 parent_style.white_space_pre,
+                parent_style.white_space_break_spaces,
             );
             Ok(())
         }
@@ -924,6 +925,7 @@ fn push_text<'doc>(
     cursor: &mut InlineCursor,
     out: &mut Vec<InlineToken<'doc>>,
     pre: bool,
+    break_spaces: bool,
 ) {
     let mut iter = text.chars().peekable();
     while let Some(ch) = iter.next() {
@@ -1116,7 +1118,8 @@ fn layout_tokens<'doc>(
                 // overflow-wrap allows it (break-word/anywhere).
                 // css-text-3 section 5.1: break-all makes every letter a
                 // soft wrap opportunity.
-                let break_all = parent_style.word_break == crate::style::WordBreak::BreakAll;
+                let break_all = parent_style.word_break == crate::style::WordBreak::BreakAll
+                    || parent_style.line_break == crate::style::LineBreakStyle::Anywhere;
                 let wrap_allowed = matches!(
                     parent_style.overflow_wrap,
                     crate::style::OverflowWrap::BreakWord | crate::style::OverflowWrap::Anywhere
@@ -1131,12 +1134,21 @@ fn layout_tokens<'doc>(
                     let mut piece = String::new();
                     let mut piece_width = 0i32;
                     let mut used = x_px;
+                    // css-text-3 section 5.1 + UAX14 GL: line-break: anywhere
+                    // still honors the non-breaking class — no break before
+                    // or after U+00A0.
+                    let mut prev_ch: Option<char> = None;
                     for ch in text.chars() {
                         let ch_width = engine
                             .measurer
                             .text_width_px(&ch.to_string(), *style)
                             .unwrap_or(0);
-                        if used != 0 && used.saturating_add(ch_width) > column_width {
+                        let gl_forbidden =
+                            prev_ch == Some('\u{00A0}') || ch == '\u{00A0}';
+                        if used != 0
+                            && !gl_forbidden
+                            && used.saturating_add(ch_width) > column_width
+                        {
                             line.push(Fragment::Text(
                                 std::mem::take(&mut piece),
                                 *style,
@@ -1164,6 +1176,7 @@ fn layout_tokens<'doc>(
                         piece.push(ch);
                         piece_width = piece_width.saturating_add(ch_width);
                         used = used.saturating_add(ch_width);
+                        prev_ch = Some(ch);
                     }
                     if !piece.is_empty() {
                         line.push(Fragment::Text(
@@ -1397,6 +1410,7 @@ fn layout_tokens<'doc>(
             TextAlign::Center => ((column_width - line_width) / 2).max(0),
             TextAlign::Right => (column_width - line_width).max(0),
         };
+        
         // css-text-3: text-indent shifts the first line's draw start.
         let indent = if line_no == 0 { first_indent_px } else { 0 };
         line_no += 1;
@@ -1488,6 +1502,46 @@ fn layout_tokens<'doc>(
                                     }));
                                     char_x = char_x.saturating_add(cw);
                                 }
+                            }
+                        }
+                        // css-text-decor-3 section 2: the decoration
+                        // lines (underline/line-through) drawn per text
+                        // fragment — the underline sits ~1/8 font below
+                        // the baseline, the line-through at ~1/2 the
+                        // x-height above it; the color defaults to the
+                        // text color (section 2.3).
+                        if style.underline || style.line_through {
+                            let deco_color = style
+                                .decoration_color
+                                .unwrap_or(style.color);
+                            let line_style = style.decoration_style;
+                            let thickness = style
+                                .decoration_thickness_px
+                                .filter(|t| *t > 0)
+                                .unwrap_or((style.font_size_px / 14).max(1));
+                            let mut push_line = |y: i32| {
+                                let _ = &line_style;
+                                engine.list.commands.push(DisplayCommand::Rect(
+                                    crate::render::DrawRect {
+                                        x_px,
+                                        y_px: y,
+                                        width_px: width,
+                                        height_px: thickness,
+                                        color: deco_color,
+                                    },
+                                ));
+                            };
+                            if style.underline {
+                                let underline_y = baseline_y
+                                    + (style.font_size_px * 9 / 8).max(1)
+                                    - thickness;
+                                push_line(underline_y);
+                            }
+                            if style.line_through {
+                                let mid_y = baseline_y
+                                    - (style.font_size_px / 3).max(1)
+                                    - thickness / 2;
+                                push_line(mid_y);
                             }
                         }
                         if let Some(href) = link_href {
@@ -1613,6 +1667,7 @@ fn layout_tokens<'doc>(
                             element_paint,
                             None,
                             false,
+                            true,
                         )
                         .map(|(h, _)| h)?;
                         ancestors.pop();
@@ -1706,6 +1761,7 @@ fn measure_tokens<'doc>(
                     continue;
                 }
                 let word_width_px = engine.measurer.text_width_px(text, *style)?;
+
                 if !nowrap && x_px != 0 && x_px.saturating_add(word_width_px) > max_width {
                     trim_trailing_spaces(&mut line);
                 lines.push(std::mem::replace(

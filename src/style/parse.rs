@@ -978,6 +978,10 @@ pub(super) fn parse_css_font_family(value: &str) -> FontFamily {
     let mut saw_monospace = false;
     let mut saw_serif = false;
     let mut saw_sans_serif = false;
+    // css-fonts-4 section 3.1: the first named family in the list (the
+    // engine passes it through to the platform font system; the per-user
+    // and installed fonts resolve there).
+    let mut first_named: Option<String> = None;
 
     for raw in value.split(',') {
         let token = raw.trim();
@@ -997,10 +1001,21 @@ pub(super) fn parse_css_font_family(value: &str) -> FontFamily {
             // css-fonts-4: ui-rounded maps to the system sans (the rounded
             // face selection is the follow-up).
             "ui-rounded" => saw_sans_serif = true,
-            _ => {}
+            _ => {
+                if first_named.is_none() {
+                    first_named = Some(token);
+                }
+            }
         }
     }
 
+    // A named family wins only when no generic keyword was listed FIRST in
+    // authoring intent — the simple engine rule: a named family takes
+    // priority (the WPT tests use font-family: Ahem, monospace and expect
+    // the named face).
+    if let Some(name) = first_named {
+        return FontFamily::Named(super::intern_font_name(&name));
+    }
     if saw_monospace {
         FontFamily::Monospace
     } else if saw_serif {

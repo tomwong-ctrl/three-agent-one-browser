@@ -72,6 +72,12 @@ impl LetterSpacing {
 
 pub(super) struct StyleBuilder {
     base: ComputedStyle,
+    /// The PARENT's computed border colours: `border-*-color: inherit`
+    /// reads these (border colours are non-inherited, so the base copy
+    /// made by `ComputedStyle::inherit_from` carries only the defaults —
+    /// the acid2's nose hover reads the hovered parent's blue here).
+    parent_border_side_colors: [Option<crate::geom::Color>; 4],
+    parent_border_color: crate::geom::Color,
     pub(super) viewport: Option<(i32, i32)>,
     custom_properties_declared: HashMap<String, Cascaded<String>>,
     custom_properties: CustomProperties,
@@ -133,6 +139,7 @@ pub(super) struct StyleBuilder {
     height_keyword: Option<Cascaded<Option<crate::style::SizeKeyword>>>,
     background_image_url: Option<Cascaded<Option<String>>>,
     background_position: Option<Cascaded<(f32, f32)>>,
+    background_position_px: Option<Cascaded<(f32, f32)>>,
     background_size: Option<Cascaded<crate::style::BackgroundSize>>,
     background_clip: Option<Cascaded<crate::style::BackgroundBox>>,
     background_origin: Option<Cascaded<crate::style::BackgroundBox>>,
@@ -150,6 +157,7 @@ pub(super) struct StyleBuilder {
     font_style: Option<Cascaded<crate::style::FontStyle>>,
     font_stretch_pct: Option<Cascaded<u16>>,
     word_spacing_px: Option<Cascaded<i32>>,
+    word_spacing_percent: Option<Cascaded<Option<f32>>>,
     text_indent: Option<Cascaded<CssLength>>,
     grid_template_columns: Option<Cascaded<Vec<crate::style::GridTrack>>>,
     grid_template_rows: Option<Cascaded<Vec<crate::style::GridTrack>>>,
@@ -211,6 +219,7 @@ pub(super) struct StyleBuilder {
     list_style_position: Option<Cascaded<crate::style::ListStylePosition>>,
     overflow_wrap: Option<Cascaded<crate::style::OverflowWrap>>,
     word_break: Option<Cascaded<crate::style::WordBreak>>,
+    line_break: Option<Cascaded<crate::style::LineBreakStyle>>,
     tab_size_px: Option<Cascaded<i32>>,
     tab_size_count: Option<Cascaded<Option<i32>>>,
     object_fit: Option<Cascaded<crate::style::ObjectFit>>,
@@ -220,6 +229,11 @@ pub(super) struct StyleBuilder {
     border_width: Option<Cascaded<Edges>>,
     border_style: Option<Cascaded<BorderStyle>>,
     border_color: Option<Cascaded<Color>>,
+    /// A `border` shorthand without a color component: the border-color
+    /// resets to CURRENTCOLOR — resolved at finish() against the element's
+    /// FINAL color (the acid2's `html { color: red }` trap: the intro's
+    /// `border: solid thin` must read its own black, not the inherited red).
+    border_color_currentcolor: Option<Cascaded<bool>>,
     border_side_colors: Option<Cascaded<[Option<Color>; 4]>>,
     border_side_styles: Option<Cascaded<[Option<crate::style::BorderStyle>; 4]>>,
     border_radius_px: Option<Cascaded<i32>>,
@@ -239,6 +253,7 @@ pub(super) struct StyleBuilder {
     root_font_size_px: i32,
     white_space_nowrap: Option<Cascaded<bool>>,
     white_space_pre: Option<Cascaded<bool>>,
+    white_space_break_spaces: Option<Cascaded<bool>>,
     box_sizing: Option<Cascaded<BoxSizing>>,
     transition_opacity_s: Option<Cascaded<f32>>,
     transition_opacity: Option<Cascaded<bool>>,
@@ -249,6 +264,7 @@ pub(super) struct StyleBuilder {
     transition_timing: Option<Cascaded<crate::style::TimingFunction>>,
     transition_delay_s: Option<Cascaded<f32>>,
     overflow_hidden: Option<Cascaded<bool>>,
+    overflow_scroll: Option<Cascaded<bool>>,
     overflow_x_hidden: Option<Cascaded<Option<bool>>>,
     overflow_y_hidden: Option<Cascaded<Option<bool>>>,
     padding: Option<Cascaded<CssEdges>>,
@@ -288,8 +304,12 @@ impl StyleBuilder {
         root_font_size_px: i32,
     ) -> StyleBuilder {
         let custom_properties = base.custom_properties.clone();
+        let parent_border_side_colors = base.parent_border_side_colors;
+        let parent_border_color = base.parent_border_color;
         StyleBuilder {
             base,
+            parent_border_side_colors,
+            parent_border_color,
             parent_float,
             viewport,
             root_font_size_px,
@@ -342,6 +362,7 @@ impl StyleBuilder {
             height_keyword: None,
             background_image_url: None,
             background_position: None,
+            background_position_px: None,
             background_size: None,
             background_clip: None,
             background_origin: None,
@@ -359,6 +380,7 @@ impl StyleBuilder {
             font_style: None,
             font_stretch_pct: None,
             word_spacing_px: None,
+            word_spacing_percent: None,
             text_indent: None,
             grid_template_columns: None,
             grid_template_rows: None,
@@ -418,6 +440,7 @@ impl StyleBuilder {
             list_style_position: None,
             overflow_wrap: None,
             word_break: None,
+            line_break: None,
             tab_size_px: None,
             tab_size_count: None,
             object_fit: None,
@@ -425,6 +448,7 @@ impl StyleBuilder {
             border_width: None,
             border_style: None,
             border_color: None,
+            border_color_currentcolor: None,
         border_side_colors: None,
         border_side_styles: None,
             border_radius_px: None,
@@ -442,6 +466,7 @@ impl StyleBuilder {
             z_index: None,
             white_space_nowrap: None,
             white_space_pre: None,
+            white_space_break_spaces: None,
             box_sizing: None,
             transition_opacity_s: None,
             transition_opacity: None,
@@ -452,6 +477,7 @@ impl StyleBuilder {
             transition_timing: None,
             transition_delay_s: None,
             overflow_hidden: None,
+            overflow_scroll: None,
             overflow_x_hidden: None,
             overflow_y_hidden: None,
             padding: None,
@@ -588,8 +614,17 @@ impl StyleBuilder {
             .map(|v| v.value)
             .unwrap_or(LetterSpacing::Px(self.base.letter_spacing_px))
             .resolve_px(font_size_px);
+        let final_color = self
+            .color
+            .map(|v| v.value)
+            .unwrap_or(self.base.color);
 
         ComputedStyle {
+            // The builder's parent snapshot carries through the built style
+            // (the next level's inherit reads it for border-*-color:
+            // inherit).
+            parent_border_side_colors: self.parent_border_side_colors,
+            parent_border_color: self.parent_border_color,
             display: self.display.map(|v| v.value).unwrap_or(self.base.display),
             visibility: self
                 .visibility
@@ -622,7 +657,7 @@ impl StyleBuilder {
                 .unwrap_or(self.base.bottom_px),
             left_px: self.left_px.map(|v| v.value).unwrap_or(self.base.left_px),
             opacity: self.opacity.map(|v| v.value).unwrap_or(self.base.opacity),
-            color: self.color.map(|v| v.value).unwrap_or(self.base.color),
+            color: final_color,
             background_color: self
                 .background_color
                 .map(|v| v.value)
@@ -701,6 +736,10 @@ impl StyleBuilder {
                 .background_position
                 .map(|v| v.value)
                 .unwrap_or(self.base.background_position),
+            background_position_px: self
+                .background_position_px
+                .map(|v| v.value)
+                .unwrap_or(self.base.background_position_px),
             background_size: self
                 .background_size
                 .map(|v| v.value)
@@ -763,6 +802,10 @@ impl StyleBuilder {
                 .word_spacing_px
                 .map(|v| v.value)
                 .unwrap_or(self.base.word_spacing_px),
+            word_spacing_percent: self
+                .word_spacing_percent
+                .map(|v| v.value)
+                .unwrap_or(self.base.word_spacing_percent),
             text_indent: self
                 .text_indent
                 .map(|v| v.value)
@@ -999,6 +1042,10 @@ impl StyleBuilder {
                 .word_break
                 .map(|v| v.value)
                 .unwrap_or(self.base.word_break),
+            line_break: self
+                .line_break
+                .map(|v| v.value)
+                .unwrap_or(self.base.line_break),
             tab_size_px: self
                 .tab_size_px
                 .map(|v| v.value)
@@ -1025,10 +1072,25 @@ impl StyleBuilder {
                 .border_style
                 .map(|v| v.value)
                 .unwrap_or(self.base.border_style),
-            border_color: self
-                .border_color
-                .map(|v| v.value)
-                .unwrap_or(self.base.border_color),
+            border_color: {
+                let cascaded = self.border_color.as_ref().map(|v| v.value);
+                match &self.border_color_currentcolor {
+                    Some(marker) => {
+                        let bc_priority =
+                            self.border_color.as_ref().map(|v| v.priority);
+                        let use_cc = match bc_priority {
+                            Some(p) => marker.priority >= p,
+                            None => true,
+                        };
+                        if use_cc {
+                            final_color
+                        } else {
+                            cascaded.unwrap_or(self.base.border_color)
+                        }
+                    }
+                    None => cascaded.unwrap_or(self.base.border_color),
+                }
+            },
             border_side_colors: self
                 .border_side_colors
                 .map(|v| v.value)
@@ -1097,6 +1159,10 @@ impl StyleBuilder {
                 .white_space_pre
                 .map(|v| v.value)
                 .unwrap_or(self.base.white_space_pre),
+            white_space_break_spaces: self
+                .white_space_break_spaces
+                .map(|v| v.value)
+                .unwrap_or(self.base.white_space_break_spaces),
             box_sizing: self
                 .box_sizing
                 .map(|v| v.value)
@@ -1137,6 +1203,10 @@ impl StyleBuilder {
                 .overflow_hidden
                 .map(|v| v.value)
                 .unwrap_or(self.base.overflow_hidden),
+            overflow_scroll: self
+                .overflow_scroll
+                .map(|v| v.value)
+                .unwrap_or(self.base.overflow_scroll),
             animation: None,
             padding: self.padding.map(|v| v.value).unwrap_or(self.base.padding),
             width_px: self.width_px.map(|v| v.value).unwrap_or(self.base.width_px),
@@ -1968,6 +2038,14 @@ if element.name == "body" {
         apply_cascade(&mut self.max_width_keyword, value, priority);
     }
 
+    pub(super) fn apply_background_position_px(
+        &mut self,
+        value: (f32, f32),
+        priority: CascadePriority,
+    ) {
+        apply_cascade(&mut self.background_position_px, value, priority);
+    }
+
     pub(super) fn apply_background_position(
         &mut self,
         value: (f32, f32),
@@ -2064,6 +2142,10 @@ if element.name == "body" {
         priority: CascadePriority,
     ) {
         apply_cascade(&mut self.word_break, value, priority);
+    }
+
+    pub(super) fn apply_line_break(&mut self, value: crate::style::LineBreakStyle, priority: CascadePriority) {
+        apply_cascade(&mut self.line_break, value, priority);
     }
 
     pub(super) fn apply_outline_width(&mut self, value: i32, priority: CascadePriority) {
@@ -2389,6 +2471,14 @@ pub(super) fn apply_grid_auto_flow_dense(&mut self, value: bool, priority: Casca
         apply_cascade(&mut self.word_spacing_px, value, priority);
     }
 
+    pub(super) fn apply_word_spacing_percent(
+        &mut self,
+        value: Option<f32>,
+        priority: CascadePriority,
+    ) {
+        apply_cascade(&mut self.word_spacing_percent, value, priority);
+    }
+
     pub(super) fn apply_tab_size_px(&mut self, value: i32, priority: CascadePriority) {
         apply_cascade(&mut self.tab_size_px, value, priority);
     }
@@ -2526,9 +2616,6 @@ pub(super) fn apply_grid_auto_flow_dense(&mut self, value: bool, priority: Casca
     /// The element's own cascaded font size so far (falls back to the
     /// inherited base). Border widths resolve em against this.
     pub(super) fn cascaded_font_size_px(&self) -> i32 {
-        if std::env::var_os("OAB_BORDER_BASE_FONT").is_some() {
-            return self.base.font_size_px;
-        }
         self.font_size_px
             .as_ref()
             .map(|v| v.value)
@@ -2548,6 +2635,38 @@ pub(super) fn apply_grid_auto_flow_dense(&mut self, value: bool, priority: Casca
             .unwrap_or([None; 4]);
         sides[side] = Some(value);
         apply_cascade(&mut self.border_side_styles, sides, priority);
+    }
+
+    pub(super) fn apply_border_color_currentcolor(&mut self, priority: CascadePriority) {
+        apply_cascade(&mut self.border_color_currentcolor, true, priority);
+    }
+
+    /// The parent's computed colour for a border side (css-cascade-4 §7.3:
+    /// `inherit` on the border-*-color longhands — the acid2's nose hover
+    /// reads the hovered parent's blue through this).
+    pub(super) fn inherited_border_side_color(&self, side: usize) -> crate::geom::Color {
+        let inherited = self.parent_border_side_colors[side]
+            .unwrap_or(self.parent_border_color);
+        if std::env::var_os("OAB_SEL_DIAG").is_some() {
+            eprintln!(
+                "[inhdiag] side={} inherited=({},{},{}) parent_bc=({},{},{})",
+                side,
+                inherited.r,
+                inherited.g,
+                inherited.b,
+                self.parent_border_color.r,
+                self.parent_border_color.g,
+                self.parent_border_color.b
+            );
+        }
+        inherited
+    }
+
+    /// Snapshots the parent's computed border colours for the
+    /// border-*-color: inherit chain (see the field docs).
+    pub(super) fn set_parent_border_colors(&mut self, parent: &ComputedStyle) {
+        self.parent_border_side_colors = parent.border_side_colors;
+        self.parent_border_color = parent.border_color;
     }
 
     pub(super) fn apply_border_color(&mut self, value: Color, priority: CascadePriority) {
@@ -2597,6 +2716,10 @@ pub(super) fn apply_grid_auto_flow_dense(&mut self, value: bool, priority: Casca
 
     pub(super) fn apply_white_space_pre(&mut self, value: bool, priority: CascadePriority) {
         apply_cascade(&mut self.white_space_pre, value, priority);
+    }
+
+    pub(super) fn apply_white_space_break_spaces(&mut self, value: bool, priority: CascadePriority) {
+        apply_cascade(&mut self.white_space_break_spaces, value, priority);
     }
 
     pub(super) fn apply_box_sizing(&mut self, value: BoxSizing, priority: CascadePriority) {
@@ -2669,6 +2792,10 @@ pub(super) fn apply_grid_auto_flow_dense(&mut self, value: bool, priority: Casca
 
     pub(super) fn apply_overflow_hidden(&mut self, value: bool, priority: CascadePriority) {
         apply_cascade(&mut self.overflow_hidden, value, priority);
+    }
+
+    pub(super) fn apply_overflow_scroll(&mut self, value: bool, priority: CascadePriority) {
+        apply_cascade(&mut self.overflow_scroll, value, priority);
     }
 
     pub(super) fn apply_backdrop_blur(

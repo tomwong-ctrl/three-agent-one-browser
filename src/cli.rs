@@ -163,7 +163,15 @@ pub fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Args, Stri
 
         if let Some(s) = arg.to_str() {
             if s.starts_with("http://") || s.starts_with("https://") {
-                parsed.target = Some(Target::Url(s.to_owned()));
+                // css-viewport-1 section 6: a trailing #fragment on a URL
+                // target names the initial scroll anchor (the acid2's
+                // test.html#top lands on the face below the intro).
+                if let Some(hash) = s.rfind('#') {
+                    parsed.target = Some(Target::Url(s[..hash].to_owned()));
+                    parsed.file_fragment = Some(s[hash + 1..].to_owned());
+                } else {
+                    parsed.target = Some(Target::Url(s.to_owned()));
+                }
                 continue;
             }
             // css-viewport-1 section 6: a trailing #fragment on the file

@@ -330,11 +330,12 @@ impl WinPainter {
         let mut cache = self.text_formats.borrow_mut();
         if !cache.contains_key(&key) {
             let family_name = match key.family {
-                FontFamily::SansSerif => "Segoe UI",
-                FontFamily::Serif => "Times New Roman",
-                FontFamily::Monospace => "Consolas",
+                FontFamily::SansSerif => "Segoe UI".to_string(),
+                FontFamily::Serif => "Times New Roman".to_string(),
+                FontFamily::Monospace => "Consolas".to_string(),
+                FontFamily::Named(id) => crate::style::font_family_name(id),
             };
-            let family_w = wstr::utf16_nul(family_name);
+            let family_w = wstr::utf16_nul(&family_name);
             // The locale selects DirectWrite's fallback font for scripts the
             // family lacks (CJK): zh-cn picks the Simplified Chinese face,
             // en-us picks another one with different glyph metrics.
