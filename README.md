@@ -73,7 +73,8 @@ layout, CSS behavior, JavaScript/browser integration, and resource loading.
 
 ### ACID2
 
-![Latest ACID2 test result](docs/images/acid2.png)
+<img width="317" height="341" alt="image" src="https://github.com/user-attachments/assets/c75fa56c-9daa-400a-9304-28c26ef8c5ec" />
+
 
 ### WebGPU
 
